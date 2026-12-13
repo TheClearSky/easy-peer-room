@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.0.3 — 2026-12-13
+
+- Fix: a lost direct link could take minutes to come back after a phone returned from the background. Failed
+  attempts backed off up to 10 min, the page coming back into view did not retry, and a network change reset only
+  the local side (the other side may be the one that offers). Now: the backoff is 30 s, 60 s, then at most 2 min;
+  `visibilitychange` (to visible) and `pageshow` count as a network change; and a network change nudges the members
+  this side has no direct link to over the bus (at most every 5 s), which resets their backoff too. Older clients
+  ignore the nudge. Seen in the jukebox's Listen together (about 5 min to recover after minimising Chrome on Android).
+- Fix: after a ONE-SIDED `restartTransport()`, the other side kept the old connection, which still looked alive, and
+  ignored fresh offers until it timed out (13 s to 43 s measured). The restarting side now sends a notice over the
+  bus, and the other side closes its connections to that member that are older than the notice, so the new one forms
+  at once. The new rescue also tries after about 3 s instead of the 10 s grace, and a nudge shortens a running grace
+  the same way.
+- `waitForDirect(memberId, timeoutMs = 15000)` on the room and the session: resolves `true` as soon as a direct path to
+  the member exists, or `false` after the timeout. `restartTransport()` still resolves when its own connections are
+  in place; await `waitForDirect` for "the path is back".
+- `LinkStatus.nextTryAt`: while `failed`, when the next attempt is due, so an app can say "retrying in 40 s".
+- `createLogBuffer({ maxEntries, title })`: a bounded in-memory log for a "Copy debug log" button. Pass its
+  `logger` to the room; `text()` gives a paste-ready dump with any IPv4 address masked; `captureConsole()` mirrors
+  the console until undone.
+
 ## 0.0.2 — 2026-12-13
 
 - Fix: a member who comes back in a NEW page (a reload, or the room resumed in a new tab) could miss messages sent

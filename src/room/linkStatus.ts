@@ -13,6 +13,10 @@ type LinkStatus = {
   /** Plain words. */
   reason?: string;
   at: number;
+  /** With `failed`: when the next attempt is due (ms since the epoch), so the
+   *  UI can say "retrying in 40 s". The page coming back into view or a
+   *  network change can bring it forward. */
+  nextTryAt?: number;
 };
 
 const statuses = new Map<string, LinkStatus>();

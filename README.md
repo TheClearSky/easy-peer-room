@@ -324,9 +324,14 @@ What happens:
   reconnects.
 - `listen()` listeners get `transport(newRoom)` with no `transport(null)` first (`null` still means the room was left).
   Register your handlers on the new one, as for any transport.
-- A direct-link rescue is stopped and a new one armed on the new connections. Members it had linked are reached over the
-  bus and tried again after the usual grace period (10 s).
-- It resolves `true` once the new connections are in place, and `false`, doing nothing, when there is nothing to
+- The others are told over the bus. They close their connections to you that are older than the notice: a connection
+  you closed can look alive to them until it times out, and WebRTC (Trystero) ignores your fresh offers meanwhile. So a
+  restart on ONE side is enough, even after the path was cut.
+- A direct-link rescue is stopped and a new one armed on the new connections. Its first attempt comes after about 3 s
+  (not the usual 10 s grace), in case WebRTC cannot re-form on its own.
+- It resolves `true` once the new connections are in place, before any peer has reconnected over them. For "the path is
+  back", wait for a member: `await room.waitForDirect(hostId, 10_000)` resolves `true` as soon as a direct path to
+  `hostId` exists, or `false` after the timeout. It resolves `false`, doing nothing, when there is nothing to
   restart: not in a room (idle, left, ended, kicked, rejected or failed) or still connecting. Given `turnServers` are kept
   for the next join even then. A call made while one runs waits for it, so calling twice is safe.
 - The `logger` gets `('room', 'transport restarted', { turn: <number of TURN servers> })`.
@@ -386,8 +391,13 @@ reachable only over the bus. A TURN server you configure sees both IPs and relay
   `audioContext.createMediaStreamDestination()` and send `destination.stream`. That works on iOS.
 - **Mobile background throttling.** A backgrounded tab or phone slows or freezes timers and may close sockets. Heartbeats
   and clock pings stall, the member may show as gone, and relay sockets reconnect when the page is visible again
-  (`online`, `visibilitychange` and `navigator.connection` changes trigger an immediate check). Re-check the clock
-  (`clock.ready` and fresh samples) after resuming, and keep the screen awake while playing if you can.
+  (`online`, `visibilitychange` and `navigator.connection` changes trigger an immediate check). A lost direct link is
+  retried by the rescue: failed attempts wait 30 s, 60 s, then at most 2 min, and the page coming back into view or a
+  network change retries within seconds on both sides (the other side is nudged over the bus). Show the state with
+  `getLinkStatus(memberId)` (`state`, `reason`, and `nextTryAt` while `failed`), and offer a "Reconnect now" button
+  that calls `restartTransport()`. A peer silent for `healthMs` (default 6 s) counts as gone; raise it for phones
+  that freeze briefly. Re-check the clock (`clock.ready` and fresh samples) after resuming, and keep the screen awake
+  while playing if you can.
 - **Public relays** come and go and rate-limit, and an event is capped at about 64 KiB. The bus is best effort.
 
 ### Controls still work without audio
@@ -489,7 +499,8 @@ chunk.
 | `createSessionRoomStorage(key)`, `createMemoryRoomStorage()` | Where the current room is kept for `resume()`                                                                              |
 | `createRelaySettings(store)`, `createLocalPreferences(ns)`   | The user's TURN server, persisted                                                                                          |
 | `createMemoryNetwork({ media })`, `createMemoryBusNetwork()` | In-memory WebRTC and bus for tests, with `sim.kill/heal/drop/reconnect`                                                    |
-| `getLinkStatus`, `subscribeLinkStatus`                       | Per-member state of the direct-link rescue, for UI                                                                         |
+| `getLinkStatus`, `subscribeLinkStatus`                       | Per-member state of the direct-link rescue, for UI (`nextTryAt` while `failed`)                                            |
+| `createLogBuffer({ maxEntries, title })`                     | A bounded log for a "Copy debug log" button: `logger`, `log`, `text()` (IPv4 masked), `clear`, `captureConsole()`          |
 | `runProbe`, `classifyMapping`, `planLink`, `connectLink`     | The NAT probe and the direct link itself                                                                                   |
 | `parseRoomInput`, `isRoomCode`, `newRoomCode`, `inviteLink`  | Room codes                                                                                                                 |
 | `canShare`, `canApprove`, `roomReducer`, …                   | The pure room model                                                                                                        |
@@ -499,6 +510,14 @@ Options shared by `RoomSession` and `createPeerRoom`: `namespace` (rooms of two 
 (default: this page plus `#/room/<code>`). A peer that closes normally (a reload, a closed tab: Chrome's
 "User-Initiated Abort, reason=Close called") is logged there as `('room', 'peer channel closed', …)`, never as an error
 in the console. `createTrysteroTransport` takes the same `logger`.
+
+For a "Copy debug log" button, pass a buffer's logger and copy its text when something fails:
+
+```ts
+const debug = createLogBuffer({ title: 'my-app debug log' });
+const room = createPeerRoom({ name, logger: debug.logger });
+copyButton.onclick = () => navigator.clipboard.writeText(debug.text());
+```
 
 ## License
 

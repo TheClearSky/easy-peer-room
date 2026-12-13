@@ -371,6 +371,12 @@ class PeerRoom {
     return this.current?.isDirect(memberId) ?? false;
   }
 
+  /** `true` once a direct path to this member exists (at once if one does), `false` after `timeoutMs`
+   *  (default 15 s). After `restartTransport()`: `await room.waitForDirect(host)` is "the path is back". */
+  waitForDirect(memberId: string, timeoutMs = 15_000): Promise<boolean> {
+    return this.current?.waitForDirect(memberId, timeoutMs) ?? Promise.resolve(false);
+  }
+
   /**
    * Receive-side audio stats of the stream(s) `memberId` sends me, from the
    * direct connection's `getStats()`: the jitter buffer (and its average in

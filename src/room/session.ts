@@ -49,6 +49,8 @@ const PRESENCE_MS = 8_000;
 const BUS_PEER_TIMEOUT_MS = 30_000;
 /** Direct peers ping each other this often (any message counts as a sign of life)… */
 const HEARTBEAT_MS = 2_000;
+/** A restart notice closes only direct peers admitted at least this long before it. */
+const RESTART_NOTICE_MARGIN_MS = 1_000;
 /** …and one silent for this long no longer counts as a working direct path. */
 const HEALTH_MS = 6_000;
 /** Message ids remembered for de-duplication (the same message may arrive
@@ -116,6 +118,9 @@ type RescueDeps = {
   callbacks: TransportCallbacks;
   handshakeTimeoutMs: number;
   sendSignal(memberId: string, data: JsonValue): void;
+  /** Armed by `restartTransport()`: the path was just cut on purpose, so the
+   *  first attempt need not wait out the whole grace period. */
+  quickStart?: boolean;
 };
 type Rescue = {
   room: TransportRoom;
@@ -234,6 +239,9 @@ class RoomSession {
    *  when: their old direct peer may be a closed tab that still looks alive
    *  for up to `healthMs`, so messages to them also go over the bus. */
   private readonly newPageUntil = new Map<string, number>();
+  /** When each direct peer was admitted, so a member's restart notice closes
+   *  only the connections it had before (never one that just formed). */
+  private readonly peerSince = new Map<string, number>();
   private readonly presenceReplyAt = new Map<string, number>();
   /** Last resync sent to each member: when, and for which reported version. */
   private readonly resyncAt = new Map<string, { at: number; theirs: string }>();
@@ -241,6 +249,15 @@ class RoomSession {
   private readonly pageId = randomToken(8);
   private readonly onPageHide = () => this.sayBusBye();
   private readonly onNetworkChange = () => this.networkChanged();
+  /** The page is shown again (a phone back from the background, a tab
+   *  switched back, a back/forward-cache restore): it may have been frozen
+   *  and its network may have changed meanwhile, so treat it like a network
+   *  change: retry the direct link now instead of after the backoff. */
+  private readonly onPageShown = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    this.log('room', 'page shown again: retrying the direct link soon');
+    this.networkChanged();
+  };
   private busPruneTimer: ReturnType<typeof setInterval> | undefined;
   private lastPresenceReplyAt = 0;
   private code: string | null = null;
@@ -381,6 +398,34 @@ class RoomSession {
     return this.hasDirectPeer(memberId);
   }
 
+  /**
+   * Resolves `true` as soon as a direct path to this member exists (at once
+   * if one does now), or `false` after `timeoutMs` without one. Use it after
+   * `restartTransport()`, which resolves when the new connections are in
+   * place, before any peer has reconnected over them.
+   */
+  waitForDirect(memberId: string, timeoutMs = 15_000): Promise<boolean> {
+    if (this.isDirect(memberId)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let done = false;
+      const check = () => {
+        if (this.isDirect(memberId)) finish(true);
+      };
+      const unsubscribe = this.subscribe(check);
+      // Health changes do not always emit; a light poll covers them.
+      const poll = setInterval(check, 250);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      function finish(value: boolean) {
+        if (done) return;
+        done = true;
+        unsubscribe();
+        clearInterval(poll);
+        clearTimeout(timer);
+        resolve(value);
+      }
+    });
+  }
+
   /** Where to send something for one member: its live direct peers, else its
    *  relay-bus peer, else nowhere. (A dead direct peer is never chosen.) */
   routeTo(memberId: string): string[] {
@@ -515,6 +560,8 @@ class RoomSession {
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', this.onPageHide);
       window.addEventListener('online', this.onNetworkChange);
+      window.addEventListener('pageshow', this.onPageShown);
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onPageShown);
       (navigator as Navigator & { connection?: EventTarget }).connection?.addEventListener?.('change', this.onNetworkChange);
     }
     if (this.bus) this.startBusPresence();
@@ -560,7 +607,7 @@ class RoomSession {
   }
 
   /** The direct-link rescue beside WebRTC (with the bus and a rescue factory). */
-  private armRescue(webrtc: TransportRoom, link: TransportLink): TransportRoom {
+  private armRescue(webrtc: TransportRoom, link: TransportLink, quickStart = false): TransportRoom {
     if (!this.bus || !this.makeRescue) return webrtc;
     const rescue = this.makeRescue({
       selfId: webrtc.selfId,
@@ -575,14 +622,15 @@ class RoomSession {
       },
       handshakeTimeoutMs: this.handshakeTimeoutMs,
       sendSignal: (memberId, data) => void this.sendBus('link', data, [memberId]),
+      quickStart,
     });
     this.rescue = rescue;
     return mergeTransports(webrtc, rescue.room);
   }
 
   /** Put a joined WebRTC transport (+ the rescue) under the composite and wire the session to it. */
-  private install(webrtc: TransportRoom, link: TransportLink) {
-    const direct = this.armRescue(webrtc, link);
+  private install(webrtc: TransportRoom, link: TransportLink, options: { restarted?: boolean } = {}) {
+    const direct = this.armRescue(webrtc, link, options.restarted);
     const { room: transport, detach } = this.makeComposite(direct);
     this.transport = transport;
     this.detachComposite = detach;
@@ -925,7 +973,8 @@ class RoomSession {
 
   private networkChanged() {
     // Our address may have changed: tell everyone now (the bus reconnects by
-    // itself), and let the rescue re-measure.
+    // itself), and let the rescue re-measure and retry (it also nudges the
+    // members it has no direct link to, so their side retries too).
     this.pokePresence();
     this.rescue?.networkChanged?.();
   }
@@ -978,6 +1027,10 @@ class RoomSession {
     }
     if (msg.action === 'bus-bye') {
       this.onBusBye('bus:' + msg.by);
+      return;
+    }
+    if (msg.action === 'transport-restarted') {
+      this.onMemberRestarted(msg.by);
       return;
     }
     // Direct-link rescue signalling (its own protocol, never a room action).
@@ -1324,6 +1377,7 @@ class RoomSession {
     if (info && !peerId.startsWith('bus:') && !how.revived) {
       // Admitted over a direct path: alive now; its bus peer is redundant.
       this.admitted.add(peerId);
+      this.peerSince.set(peerId, this.now());
       this.lastHeard.set(peerId, this.now());
       this.healthy.add(peerId);
       this.dropBusPeer(info.memberId);
@@ -1346,6 +1400,7 @@ class RoomSession {
     const reason = this.goneReason(info?.memberId);
     if (info) this.log('room', 'peer gone', { peer: peerId.slice(0, 6), member: info.memberId.slice(0, 6), reason });
     this.admitted.delete(peerId);
+    this.peerSince.delete(peerId);
     this.lastHeard.delete(peerId);
     this.peers.delete(peerId);
     if (info) this.departed.set(info.memberId, reason);
@@ -1437,6 +1492,21 @@ class RoomSession {
     if (!this.state) return;
     const bye = await seal<ByePayload>(this.identity, 'wt-bye', { kind: 'bye', room: this.roomId, end, epoch: this.state.epoch });
     await this.transport?.send('bye', bye);
+  }
+
+  /** A member restarted its connections (`restartTransport()`): our direct
+   *  peers to it are dead even if they still look open, so close them now
+   *  (only those older than the notice) and let a fresh one form at once. */
+  private onMemberRestarted(memberId: string) {
+    if (!this.inRoom || !this.state || !isMember(this.state, memberId)) return;
+    const cutoff = this.now() - RESTART_NOTICE_MARGIN_MS;
+    for (const [peerId, info] of [...this.peers]) {
+      if (info.memberId !== memberId || peerId.startsWith('bus:')) continue;
+      if ((this.peerSince.get(peerId) ?? 0) > cutoff) continue;
+      this.log('room', 'member restarted its connections: closing the old one', { peer: peerId.slice(0, 6), member: memberId.slice(0, 6) });
+      this.transport?.closePeer(peerId);
+    }
+    this.rescue?.onSignal(memberId, { t: 'nudge' });
   }
 
   private dropMember(memberId: string) {
@@ -1537,6 +1607,8 @@ class RoomSession {
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', this.onPageHide);
       window.removeEventListener('online', this.onNetworkChange);
+      window.removeEventListener('pageshow', this.onPageShown);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onPageShown);
       (navigator as Navigator & { connection?: EventTarget }).connection?.removeEventListener?.('change', this.onNetworkChange);
     }
     const rescue = this.rescue;
@@ -1653,6 +1725,10 @@ class RoomSession {
       console.warn('[easy-peer-room] restart: closing the old connections failed', error);
     }
     if (generation !== this.generation || this.transport !== old) return false;
+    // The others may still hold our old connection open (it looks alive to
+    // them until it times out, and they ignore fresh offers from us until
+    // then): tell them over the bus to close it, before the new offers go out.
+    void this.sendBus('transport-restarted', {});
     // 4. Join again.
     const turn = this.turnServers();
     let webrtc: TransportRoom;
@@ -1672,7 +1748,7 @@ class RoomSession {
       void Promise.resolve(webrtc.leave()).catch(() => {});
       return false;
     }
-    this.install(webrtc, link);
+    this.install(webrtc, link, { restarted: true });
     this.log('room', 'transport restarted', { turn: turn.length });
     this.pokePresence();
     this.emit();
