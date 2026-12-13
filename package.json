@@ -1,0 +1,85 @@
+{
+  "name": "@theclearsky/easy-peer-room",
+  "version": "0.0.1",
+  "description": "Serverless browser-to-browser rooms: join with a room code, owner approval, typed messages, clock sync and media between peers — WebRTC discovered over public Nostr relays, an end-to-end encrypted relay fallback and a direct-link rescue. No backend.",
+  "license": "MIT",
+  "author": "Deepak Prasad <TheClearSky@github.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheClearSky/easy-peer-room.git"
+  },
+  "keywords": [
+    "webrtc",
+    "p2p",
+    "peer-to-peer",
+    "serverless",
+    "nostr",
+    "trystero",
+    "room",
+    "clock-sync",
+    "react",
+    "typescript"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "import": "./dist/react.js",
+      "require": "./dist/react.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && vite build && node --experimental-strip-types scripts/check-dist.ts",
+    "type-check": "tsc -p tsconfig.json",
+    "test:unit": "vitest run",
+    "test:unit:watch": "vitest",
+    "pretty": "prettier --write .",
+    "pretty:check": "prettier --check ."
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "dependencies": {
+    "@noble/secp256k1": "^3.1.0",
+    "@trystero-p2p/core": "^0.25.4",
+    "trystero": "^0.25.4",
+    "zod": "^4.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.0",
+    "@types/react": "^19.3.0",
+    "prettier": "^3.9.9",
+    "react": "^19.3.0",
+    "typescript": "~5.9.2",
+    "vite": "^7.3.6",
+    "vite-plugin-dts": "^4.5.4",
+    "vitest": "^3.2.7"
+  },
+  "homepage": "https://github.com/TheClearSky/easy-peer-room#readme",
+  "bugs": {
+    "url": "https://github.com/TheClearSky/easy-peer-room/issues"
+  }
+}

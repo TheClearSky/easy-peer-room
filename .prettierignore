@@ -1,0 +1,9 @@
+dist
+node_modules
+package-lock.json
+.claude
+# Moved byte for byte from watch-together (see PROVENANCE.md): kept identical.
+src/__tests__/session.test.ts
+src/__tests__/directlink.test.ts
+src/__tests__/roomModel.test.ts
+src/__tests__/netprobe.test.ts
