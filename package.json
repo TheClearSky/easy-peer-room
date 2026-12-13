@@ -1,6 +1,6 @@
 {
   "name": "@theclearsky/easy-peer-room",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Serverless browser-to-browser rooms: join with a room code, owner approval, typed messages, clock sync and media between peers — WebRTC discovered over public Nostr relays, an end-to-end encrypted relay fallback and a direct-link rescue. No backend.",
   "license": "MIT",
   "author": "Deepak Prasad <TheClearSky@github.com>",

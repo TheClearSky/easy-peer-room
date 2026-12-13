@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.2 — 2026-12-13
+
+- Fix: a member who comes back in a NEW page (a reload, or the room resumed in a new tab) could miss messages sent
+  to them for up to `healthMs` (6 s): their old tab's direct connection still looked alive, so member-addressed
+  messages went only there. Now, for `healthMs` after a member's presence shows a new page id, everything sent to
+  that member also goes over the relay bus (each message is still delivered once). Seen in the jukebox's Listen
+  together e2e (a lyrics reply lost after a guest resumed in a new tab).
+
 ## 0.0.1 — 2026-12-13
 
 First release: watch-together's serverless room layer, extracted into a library (see PROVENANCE.md).

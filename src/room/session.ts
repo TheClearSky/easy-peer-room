@@ -230,6 +230,10 @@ class RoomSession {
   private readonly seenIds = new Set<string>();
   /** Each member's page id from their bus presence (a reload changes it). */
   private readonly busPage = new Map<string, string>();
+  /** Members that just came back in a new page (a reload or a new tab), until
+   *  when: their old direct peer may be a closed tab that still looks alive
+   *  for up to `healthMs`, so messages to them also go over the bus. */
+  private readonly newPageUntil = new Map<string, number>();
   private readonly presenceReplyAt = new Map<string, number>();
   /** Last resync sent to each member: when, and for which reported version. */
   private readonly resyncAt = new Map<string, { at: number; theirs: string }>();
@@ -806,7 +810,7 @@ class RoomSession {
         // A direct peer that has gone quiet may be dead: send over the bus too.
         for (const id of direct) {
           const member = this.peers.get(id)?.memberId;
-          if (member && (detached || !this.healthy.has(id)) && this.bus) busMembers.add(member);
+          if (member && (detached || !this.healthy.has(id) || this.isNewPage(member)) && this.bus) busMembers.add(member);
         }
         if (direct.length > 0 && !detached) await webrtc.send(action, wire, direct);
         if (busMembers.size > 0) await toBus(action, wire, [...busMembers]);
@@ -995,6 +999,15 @@ class RoomSession {
     this.onHandlers.get(msg.action)?.(unwrapped.data as JsonValue, direct ?? 'bus:' + msg.by);
   }
 
+  /** The member came back in a new page moments ago (see `newPageUntil`). */
+  private isNewPage(memberId: string): boolean {
+    const until = this.newPageUntil.get(memberId);
+    if (until === undefined) return false;
+    if (until > this.now()) return true;
+    this.newPageUntil.delete(memberId);
+    return false;
+  }
+
   /** A live (heard-from) direct peer of this member exists. */
   private hasDirectPeer(memberId: string): boolean {
     return this.healthyPeersOf(memberId).length > 0;
@@ -1018,7 +1031,12 @@ class RoomSession {
     const page = typeof info.page === 'string' ? info.page : undefined;
     const previousPage = this.busPage.get(by);
     if (page) this.busPage.set(by, page);
-    if (page && previousPage && previousPage !== page && this.peers.has('bus:' + by)) this.onPeerLeave('bus:' + by);
+    if (page && previousPage && previousPage !== page) {
+      // Until the old page's direct peer is known dead (or the new page's is
+      // up), whatever we send them goes over the bus too (dedup is by id).
+      this.newPageUntil.set(by, this.now() + this.healthMs);
+      if (this.peers.has('bus:' + by)) this.onPeerLeave('bus:' + by);
+    }
     // A fresh presence (a tick, or "I'm back") always gets a resync if behind;
     // a mere reply only if we did not just send one for that version.
     this.resyncIfBehind(by, info.epoch, info.version, !info.reply);
@@ -1534,6 +1552,7 @@ class RoomSession {
     await safely(() => bus?.leave());
     this.busPeers.clear();
     this.busPage.clear();
+    this.newPageUntil.clear();
     this.healthy.clear();
     this.admitted.clear();
     this.lastHeard.clear();

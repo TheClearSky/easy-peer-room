@@ -10,6 +10,7 @@ import { createEphemeralIdentity } from '../room/identity';
 import { createPeerRoom } from '../room/peerRoom';
 import type { PeerEvent, PeerRoom, PeerRoomOptions } from '../room/peerRoom';
 import { createMemoryBusNetwork } from '../room/relayBus';
+import { createMemoryRoomStorage } from '../room/storage';
 import { RoomSession } from '../room/session';
 import { createMemoryNetwork } from '../room/transport';
 import type { JoinTransport, TransportRoom } from '../room/transport';
@@ -224,6 +225,40 @@ describe('channels over the relay bus', () => {
     await until(() => got.includes('after'), 'after arrives');
     await sleep(200);
     expect(got).toEqual(['during', 'after']);
+    await world.leaveAll();
+  }, 20000);
+
+  it('a member resumed in a NEW tab gets messages sent to it at once, while the old tab still looks alive (ask #10)', async () => {
+    // The old tab closes without a goodbye: its direct path dies silently and
+    // still counts as healthy for `healthMs`. The new tab is on the bus only.
+    const world = makeWorld();
+    const slow = { ...TIMING, healthMs: 4000 };
+    const host = await world.add('Deepak', { timing: slow });
+    const identity = await createEphemeralIdentity();
+    const storage = createMemoryRoomStorage();
+    const oldTab = await world.add('Asha', { identity, roomStorage: storage, timing: slow });
+    const hostChat = host.channel('chat', chatSchema);
+    await pair(host, oldTab);
+    await until(() => storage.load()?.envelope != null, 'the guest stored the room');
+    world.net.sim.kill(host.transportRoom!.selfId, oldTab.transportRoom!.selfId);
+    world.bus.setOffline(1, true); // the old tab's relay socket is gone too
+    const newTab = createPeerRoom({
+      name: 'Asha',
+      identity,
+      transport: isolatedJoin,
+      joinBus: world.bus.joinBus,
+      directLinkRescue: false,
+      roomStorage: storage,
+      timing: slow,
+    });
+    const got: string[] = [];
+    newTab.channel('chat', chatSchema).on((message) => got.push(message.text));
+    expect(await newTab.resume()).toBe(true);
+    await until(() => newTab.getSnapshot().online.has(host.me), 'the new tab sees the host', 4000);
+    expect(host.isDirect(oldTab.me)).toBe(true); // the dead old path still looks alive
+    hostChat.send({ text: 'lyrics', seq: 1 }, oldTab.me);
+    await until(() => got.includes('lyrics'), 'the member-addressed message reaches the new tab', 1500);
+    await newTab.leave();
     await world.leaveAll();
   }, 20000);
 });
