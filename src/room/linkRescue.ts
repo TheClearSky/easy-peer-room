@@ -30,6 +30,8 @@ type RescueDeps = {
   callbacks: TransportCallbacks;
   handshakeTimeoutMs: number;
   sendSignal(memberId: string, data: JsonValue): void;
+  /** Right after `restartTransport()`: the first attempt waits QUICK_WAIT_MS, not the whole grace. */
+  quickStart?: boolean;
 };
 
 type Rescue = {
@@ -47,7 +49,16 @@ type RescueConfig = {
   sprayIp?: string;
 };
 
-const MAX_BACKOFF_MS = 10 * 60_000;
+/** Failed attempts back off 30 s, 60 s, 120 s, then stay at this. The member
+ *  is still reachable over the bus the whole time, so a retry is cheap, and a
+ *  phone back from the background should not wait minutes (0.0.3; was 10 min). */
+const MAX_BACKOFF_MS = 2 * 60_000;
+/** The grace before trying, right after a restart or a nudge: long enough
+ *  for WebRTC to re-form on its own (about 1 s when it can), short enough
+ *  that a strict network does not wait the full grace again. */
+const QUICK_WAIT_MS = 3_000;
+/** A network change or the page coming back nudges the other side at most this often. */
+const NUDGE_EVERY_MS = 5_000;
 /** A plan judged infeasible is retried after this (networks change). */
 const INFEASIBLE_RETRY_MS = 3 * 60_000;
 
@@ -81,6 +92,12 @@ function rescueConfigFromUrl(search = typeof location === 'undefined' ? '' : loc
     adjustPlan,
     sprayIp: params.get('sprayip') ?? undefined,
   };
+}
+
+/** Not part of the link handshake: "my network or page just changed, retry
+ *  now". The receiver only resets its backoff for the sender. */
+function isNudge(data: unknown): boolean {
+  return !!data && (data as { t?: unknown }).t === 'nudge';
 }
 
 function isLinkMessage(data: unknown): data is LinkMessage {
@@ -120,13 +137,18 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
     const members = new Map<string, MemberState>();
     const handlers = new Map<string, Set<(message: LinkMessage) => void>>();
     let stopped = !config.enabled;
+    let lastNudgeAt = -Infinity;
+    const createdAt = Date.now();
+    /** A firstSeen that leaves only QUICK_WAIT_MS of grace from now. */
+    const quickFirstSeen = () => Date.now() - Math.max(0, config.waitMs - QUICK_WAIT_MS);
     if (!config.enabled) debugLog('link', 'rescue disabled (link=off)');
     else debugLog('link', 'rescue on', { self: deps.selfId.slice(0, 6), waitMs: config.waitMs });
 
     const stateOf = (memberId: string): MemberState => {
       let state = members.get(memberId);
       if (!state) {
-        state = { firstSeen: Date.now(), running: null, failures: 0, nextTryAt: 0, linked: false };
+        const quick = deps.quickStart && Date.now() - createdAt < 10_000;
+        state = { firstSeen: quick ? quickFirstSeen() : Date.now(), running: null, failures: 0, nextTryAt: 0, linked: false };
         members.set(memberId, state);
       }
       return state;
@@ -190,6 +212,7 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
           feasible: plan?.feasible,
           reason: plan && !plan.feasible ? plan.reason : `No direct link yet (${error instanceof Error ? error.message : String(error)}).`,
           at: Date.now(),
+          nextTryAt: state.nextTryAt,
         });
         log('attempt failed', { retryInS: Math.round(backoff / 1000) });
       } finally {
@@ -217,7 +240,17 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
     return {
       room,
       onSignal(memberId, data) {
-        if (stopped || !isLinkMessage(data)) return;
+        if (stopped) return;
+        if (isNudge(data)) {
+          const state = stateOf(memberId);
+          if (state.linked) return;
+          debugLog('link', 'nudged: the other side changed network or came back, retrying soon', { member: memberId.slice(0, 6) });
+          state.failures = 0;
+          state.nextTryAt = 0;
+          state.firstSeen = Math.min(state.firstSeen, quickFirstSeen());
+          return;
+        }
+        if (!isLinkMessage(data)) return;
         if (data.t === 'hello') {
           const state = stateOf(memberId);
           if (state.running === data.attempt) return;
@@ -264,9 +297,14 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
         if (stopped) return;
         debugLog('link', 'network changed: re-measuring, retrying soon');
         sharedProfiles.invalidate();
-        for (const state of members.values()) {
+        const now = Date.now();
+        const nudge = now - lastNudgeAt >= NUDGE_EVERY_MS;
+        if (nudge) lastNudgeAt = now;
+        for (const [memberId, state] of members) {
           state.failures = 0;
           state.nextTryAt = 0;
+          // Whichever side offers, the other side's backoff is stale too.
+          if (nudge && !state.linked && state.seenAs === 'relay') deps.sendSignal(memberId, { t: 'nudge' });
         }
       },
       async stop() {

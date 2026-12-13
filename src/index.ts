@@ -85,3 +85,5 @@ export type { ClockSample, ScheduleOptions } from './sync/clockSync';
 // ── diagnostics ───────────────────────────────────────────────────────────
 export { maskIp, noopLogger } from './room/logger';
 export type { PeerRoomLogger } from './room/logger';
+export { createLogBuffer } from './room/logBuffer';
+export type { LogBuffer, LogBufferOptions, LogEntry } from './room/logBuffer';
