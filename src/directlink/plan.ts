@@ -68,6 +68,10 @@ function timeoutFor(a: SidePlan, b: SidePlan): number {
   return Math.round(BASE_TIMEOUT_MS + sprayMs + socketsMs);
 }
 
+/** The reason of a plan ruled out by a "no UDP" measurement, which is often
+ *  only a network that was gone for a moment. */
+const NO_UDP_REASON = 'One network blocks UDP, so no direct link is possible from it.';
+
 const plain: SidePlan = { sockets: 1, spray: { kind: 'none' } };
 
 function planLink(offerer: NatProfile | null, answerer: NatProfile | null): LinkPlan {
@@ -84,7 +88,7 @@ function planLink(offerer: NatProfile | null, answerer: NatProfile | null): Link
   });
 
   if (a === 'blocked' || b === 'blocked') {
-    return make('impossible', false, 'One network blocks UDP, so no direct link is possible from it.', plain, plain);
+    return make('impossible', false, NO_UDP_REASON, plain, plain);
   }
   if (a === 'open' && b === 'open') {
     return make('plain', true, 'Both networks are forgiving; a normal direct link should work.', plain, plain);
@@ -136,4 +140,4 @@ function planLink(offerer: NatProfile | null, answerer: NatProfile | null): Link
   );
 }
 
-export { BIRTHDAY_SOCKETS, CHECKS_PER_SECOND, kindOf, planLink, rangeOf, triesFor };
+export { BIRTHDAY_SOCKETS, CHECKS_PER_SECOND, kindOf, NO_UDP_REASON, planLink, rangeOf, triesFor };

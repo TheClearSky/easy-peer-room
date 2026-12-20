@@ -18,6 +18,7 @@
 import type { JsonValue } from '@trystero-p2p/core';
 import { connectLink, createProfileCache, LINK_ICE_SERVERS, LinkError } from '../directlink';
 import type { LinkMessage, LinkPlan, LinkSignal, ProfileCache } from '../directlink';
+import { NO_UDP_REASON } from '../directlink/plan';
 import { createLinkRoom } from './linkRoom';
 import { getLinkStatus, setLinkStatus } from './linkStatus';
 import type { PeerRoomLogger } from './logger';
@@ -39,6 +40,8 @@ type Rescue = {
   onSignal(memberId: string, data: unknown): void;
   notePresence(memberId: string, direct: boolean): void;
   networkChanged(): void;
+  /** They left the room: no more attempts, and a fresh start if they come back. */
+  forget?(memberId: string): void;
   stop(): Promise<void>;
 };
 
@@ -61,6 +64,9 @@ const QUICK_WAIT_MS = 3_000;
 const NUDGE_EVERY_MS = 5_000;
 /** A plan judged infeasible is retried after this (networks change). */
 const INFEASIBLE_RETRY_MS = 3 * 60_000;
+/** …but sooner when one side measured "no UDP at all": a phone between two
+ *  networks reads like that too, and is measured anew for each attempt. */
+const NO_UDP_RETRY_MS = 60_000;
 
 /** The defaults: on, after a 10 s grace. */
 const DEFAULT_RESCUE_CONFIG: RescueConfig = { enabled: true, waitMs: 10_000 };
@@ -167,13 +173,15 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
     const run = async (memberId: string, role: 'offerer' | 'answerer', attempt: string, hello?: Extract<LinkMessage, { t: 'hello' }>) => {
       const state = stateOf(memberId);
       state.running = attempt;
+      /** The room was left, by me or by them, while this attempt ran. */
+      const over = () => stopped || members.get(memberId) !== state;
       const tag = memberId.slice(0, 6);
       const log = (event: string, data?: Record<string, unknown>) => debugLog('link', event, { member: tag, attempt, ...data });
       setLinkStatus(memberId, { state: 'trying', at: Date.now() });
       log('attempt start', { role });
       try {
         const profile = await sharedProfiles.get();
-        if (stopped) return;
+        if (over()) return;
         const result = await connectLink({
           role,
           attempt,
@@ -186,7 +194,7 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
           sprayIp: config.sprayIp,
           maskIp,
         });
-        if (stopped) {
+        if (over()) {
           result.pc.close();
           return;
         }
@@ -198,13 +206,16 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
           at: Date.now(),
         });
         await room.adopt({ pc: result.pc, channel: result.channel, initiator: role === 'offerer', drainEarly: result.drainEarly });
+        if (over()) return;
         state.linked = true;
         state.failures = 0;
         setLinkStatus(memberId, { state: 'linked', plan: result.plan.name, feasible: true, reason: result.plan.reason, at: Date.now() });
       } catch (error) {
+        if (over()) return;
         const plan = error instanceof LinkError ? error.plan : null;
         state.failures += 1;
-        const backoff = plan && !plan.feasible ? INFEASIBLE_RETRY_MS : Math.min(MAX_BACKOFF_MS, 30_000 * 2 ** (state.failures - 1));
+        const ruledOut = plan && !plan.feasible ? (plan.reason === NO_UDP_REASON ? NO_UDP_RETRY_MS : INFEASIBLE_RETRY_MS) : null;
+        const backoff = ruledOut ?? Math.min(MAX_BACKOFF_MS, 30_000 * 2 ** (state.failures - 1));
         state.nextTryAt = Date.now() + backoff;
         setLinkStatus(memberId, {
           state: 'failed',
@@ -306,6 +317,10 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
           // Whichever side offers, the other side's backoff is stale too.
           if (nudge && !state.linked && state.seenAs === 'relay') deps.sendSignal(memberId, { t: 'nudge' });
         }
+      },
+      forget(memberId) {
+        if (!members.delete(memberId)) return;
+        setLinkStatus(memberId, null);
       },
       async stop() {
         stopped = true;

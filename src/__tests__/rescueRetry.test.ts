@@ -7,10 +7,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JsonValue } from '@trystero-p2p/core';
+import type { NatProfile } from '../directlink';
 
 const connectLink = vi.fn();
 vi.mock('../directlink', async (importOriginal) => ({ ...(await importOriginal<typeof import('../directlink')>()), connectLink }));
 
+const { LinkError, planLink } = await import('../directlink');
 const { createRescueFactory } = await import('../room/linkRescue');
 const { getLinkStatus, setLinkStatus } = await import('../room/linkStatus');
 
@@ -67,6 +69,22 @@ describe('rescue retry timing (0.0.3)', () => {
     await rescue.stop();
   });
 
+  it.each([
+    ['measured without UDP (perhaps between two networks): after a minute', { mapping: 'no-udp' }, 60],
+    ['both strict and random: after three minutes', { mapping: 'strict', ports: 'random', min: 1024, max: 65000 }, 180],
+  ])('a plan that cannot work, %s', async (_what, network, seconds) => {
+    const profile = { ports: 'too-few', min: 0, max: 0, delta: 0, ipv6: false, ...network } as NatProfile;
+    const plan = planLink(profile, profile);
+    expect(plan.feasible).toBe(false);
+    connectLink.mockRejectedValue(new LinkError(plan.reason, plan));
+    const { rescue } = makeRescue();
+    rescue.notePresence(OTHER, false);
+    while (connectLink.mock.calls.length === 0) await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(Math.round((getLinkStatus(OTHER)!.nextTryAt! - Date.now()) / 1000)).toBe(seconds);
+    await rescue.stop();
+  });
+
   it('a nudge from the other side resets the backoff: the next attempt comes within one tick', async () => {
     const { rescue } = makeRescue();
     rescue.notePresence(OTHER, false);
@@ -119,6 +137,38 @@ describe('rescue retry timing (0.0.3)', () => {
     rescue.onSignal(OTHER, { t: 'nudge' });
     await vi.advanceTimersByTimeAsync(4_100);
     expect(connectLink).toHaveBeenCalledTimes(1);
+    await rescue.stop();
+  });
+
+  it('stops trying for somebody who left the room, and starts afresh when they are back', async () => {
+    const { rescue } = makeRescue();
+    rescue.notePresence(OTHER, false);
+    await vi.advanceTimersByTimeAsync(42_000); // two attempts: the next wait is 60 s
+    const tries = connectLink.mock.calls.length;
+    expect(tries).toBe(2);
+    rescue.forget?.(OTHER);
+    expect(getLinkStatus(OTHER)).toBeNull();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(connectLink).toHaveBeenCalledTimes(tries);
+    expect(getLinkStatus(OTHER)).toBeNull();
+
+    rescue.notePresence(OTHER, false);
+    await vi.advanceTimersByTimeAsync(12_100); // the usual 10 s, not what was left of the wait
+    expect(connectLink).toHaveBeenCalledTimes(tries + 1);
+    await rescue.stop();
+  });
+
+  it('an attempt still running when they leave says nothing about them afterwards', async () => {
+    const { rescue } = makeRescue();
+    let fail: (error: Error) => void = () => {};
+    connectLink.mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+    rescue.notePresence(OTHER, false);
+    await vi.advanceTimersByTimeAsync(12_100);
+    expect(connectLink).toHaveBeenCalledTimes(1);
+    rescue.forget?.(OTHER);
+    fail(new Error('timed out'));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(getLinkStatus(OTHER)).toBeNull();
     await rescue.stop();
   });
 

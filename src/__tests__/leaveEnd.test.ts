@@ -53,7 +53,7 @@ function makeWorld(options: { bus?: boolean } = {}) {
   const leaveAll = async () => {
     for (const room of rooms) await room.leave();
   };
-  return { net, add, leaveAll };
+  return { net, bus, add, leaveAll };
 }
 
 async function admit(host: PeerRoom, code: string, ...guests: PeerRoom[]) {
@@ -76,6 +76,42 @@ const goneEvents = (room: PeerRoom) => {
 };
 
 describe('the owner leaving', () => {
+  it('is "left" even when the handover arrives last, after a last word over the relays', async () => {
+    const world = makeWorld();
+    const host = await world.add('Asha');
+    // Everything reaches the guest at once, but room states are slow.
+    let slow = false;
+    const net = world.net;
+    const guest = await world.add('Ravi', {
+      transport: async (...args) => {
+        const room = await net.join(...args);
+        return {
+          ...room,
+          on: (action, handler) =>
+            room.on(action, action === 'room-state' ? (data, from) => void sleep(slow ? 500 : 0).then(() => handler(data, from)) : handler),
+        };
+      },
+      joinBus: (roomId, code, handlers) =>
+        world.bus.joinBus(roomId, code, {
+          ...handlers,
+          onMessage: (plaintext) => {
+            const action = (JSON.parse(plaintext) as { payload?: { action?: string } }).payload?.action;
+            void sleep(slow && action === 'room-state' ? 500 : 0).then(() => handlers.onMessage(plaintext));
+          },
+        }),
+    });
+    const code = await host.create();
+    await admit(host, code, guest);
+    const hostId = host.me;
+    const events = goneEvents(guest);
+    slow = true;
+    await host.leave();
+    await until(() => guest.getSnapshot().room?.owner === guest.me, 'the handover is here', 6000);
+    expect(guest.getSnapshot().departed.get(hostId)).toBe('left');
+    expect(new Set(events.map((event) => event.reason))).toEqual(new Set(['left']));
+    await world.leaveAll();
+  });
+
   it('by default hands the room over; the others see the owner gone with reason "left"', async () => {
     const world = makeWorld();
     const host = await world.add('Deepak');

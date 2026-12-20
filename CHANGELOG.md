@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.0.4 — 2026-12-20
+
+- Fix: **somebody who left on purpose could never come back.** The earlier "let in" was remembered, so the others
+  accepted the new knock by themselves, while the owner's room state no longer had that person: they stayed `waiting`
+  for ever and nobody was asked. Leaving now ends the "let in", and coming back is a new knock. The side that lets
+  people in needs this version; the joiner's version does not matter.
+- Fix: a message whose signature was still being checked when you left a room could count after you had joined the same
+  room again, and leave you `waiting` for ever.
+- Fix: a member who was let in while the relays lost every copy of the room state gets it on their next sign of life.
+- Fix: a joiner reachable only over the relays stayed in `requests` after cancelling or closing the page. The request
+  now goes at once, or after about 30 s of silence (`busPeerTimeoutMs`), and is back when they are.
+- Fix: after the owner's page reloaded, somebody who had just left could show up in `requests`: relays repeat the last
+  seconds newest first, so their goodbye came before an older "I am here".
+- Fix: leaving right after being let in over the relays could say goodbye to nobody, so you stayed a member.
+- Fix: a member who left on purpose could be reported as `dropped` when the goodbye overtook the new room state.
+- Fix: the unhandled "reading 'owner' of null" when leaving while an admission was being checked.
+- Fix: the stored room is cleared when you are removed, so a reload does not try to resume it.
+- Fix: the direct-link rescue went on trying for somebody who had left, and its waits still counted when they came back.
+- A direct link ruled out because one side measured "no UDP" is retried after 1 min, not 3: a phone between two
+  networks measures the same.
+- New: `room.kick(memberId, { ban? })`, `room.leave({ silent: true })` and `room.mediaRoom` (the typed `media`: peer
+  connections by peer id, and streams). `session.kick` takes `{ ban: false }` too.
+
 ## 0.0.3 — 2026-12-13
 
 - Fix: a lost direct link could take minutes to come back after a phone returned from the background. Failed
