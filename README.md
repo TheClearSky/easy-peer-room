@@ -203,7 +203,13 @@ const sendStats = await sending.stats(guestId); // roundTripTime and packetsLost
   knocking, and `room.resume()` re-enters the room stored for this tab.
 - The owner's signed, versioned room state is the truth: members, approvers, bans and per-member rules. Ownership moves
   only when the owner leaves on purpose (to the next in line) or hands it over (`session.transferOwnership(id)`). Going
-  offline does not hand it over. `session.kick(id)` removes and bans a member.
+  offline does not hand it over. `room.kick(id)` removes a member for good; with `{ ban: false }` they may knock again.
+  Their status becomes `kicked`, and their stored room is cleared.
+- **Leaving and coming back.** Whoever leaves on purpose is out: coming back is a new knock. Whoever only dropped out
+  (closed the tab, lost the network, or left with `room.leave({ silent: true })`) is still a member and gets back in
+  without one.
+- A knock disappears from `snapshot.requests` when the joiner cancels, closes the page, or has not been heard from for
+  about 30 s. It is back as soon as they are.
 - **Ending the room.** `room.leave()` from the owner hands the room to the next in line. `room.leave({ end: true })`
   ends it for everyone instead: each member's status becomes `{ kind: 'ended', by: ownerId }`, their `onPeer` 'gone'
   events and `snapshot.departed` say `'ended'`, they leave the room's connections, and the stored room is cleared so a

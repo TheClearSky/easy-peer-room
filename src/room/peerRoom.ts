@@ -196,6 +196,11 @@ class PeerRoom {
     return this.current?.transportRoom ?? null;
   }
 
+  /** The peer connections (`getPeers()`, by peer id) and streams under the room, when connected. */
+  get mediaRoom(): MediaRoom | null {
+    return this.current?.mediaRoom ?? null;
+  }
+
   /** Load the identity and build the session (once). Nothing connects yet. */
   ready(): Promise<RoomSession> {
     this.sessionPromise ??= this.build();
@@ -304,9 +309,14 @@ class PeerRoom {
    * members' status becomes `ended`, their `onPeer` 'gone' events say
    * `reason: 'ended'`, and nobody owns an empty room. From a member who is
    * not the owner, `end` is a plain leave.
+   *
+   * `silent: true` goes without a goodbye: the others see a dropped
+   * connection, and I stay a member who can come back without knocking (e.g.
+   * to hand the room over to another tab of this browser). It clears
+   * `roomStorage` like any leave, and wins over `end`.
    */
-  async leave(options: { end?: boolean } = {}): Promise<void> {
-    await this.current?.leave(options.end ? { end: true } : {});
+  async leave(options: { end?: boolean; silent?: boolean } = {}): Promise<void> {
+    await this.current?.leave(options.silent ? { silent: true } : options.end ? { end: true } : {});
   }
 
   /**
@@ -336,6 +346,12 @@ class PeerRoom {
 
   async reject(memberId: string): Promise<void> {
     await this.current?.reject(memberId);
+  }
+
+  /** Remove a member (owner only); their status becomes `kicked`. They cannot
+   *  come back, unless `ban: false`: then they may knock again. */
+  async kick(memberId: string, options: { ban?: boolean } = {}): Promise<void> {
+    await this.current?.kick(memberId, options);
   }
 
   // ── what features ride on ───────────────────────────────────────────────
@@ -402,7 +418,7 @@ class PeerRoom {
 
   /** Stats from the first of these peers' connections that has any; null when none has a connection. */
   private async statsOver(peerIds: readonly string[], side: 'receive' | 'send', trackIds?: readonly string[]): Promise<StreamStats | null> {
-    const media = (this.current?.transportRoom?.media as MediaRoom | null | undefined) ?? null;
+    const media = this.mediaRoom;
     if (!media || peerIds.length === 0) return null;
     const connections = media.getPeers();
     let best: StreamStats | null = null;
@@ -528,7 +544,7 @@ class PeerRoom {
     const wanted = options.to === undefined ? null : new Set(([] as string[]).concat(options.to as string | string[]));
     const sent = new Map<string, MediaStream>();
     let stopped = false;
-    const media = () => (this.current?.transportRoom?.media as MediaRoom | null | undefined) ?? null;
+    const media = () => this.mediaRoom;
     const sendTo = (peerId: string, memberId: string | undefined) => {
       if (stopped || peerId.startsWith('bus:') || sent.has(peerId) || !memberId || memberId === this.me) return;
       if (wanted && !wanted.has(memberId)) return;

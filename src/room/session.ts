@@ -41,6 +41,7 @@ import { canApprove, createRoom, isMember, isNewer, roomReducer, successorOf } f
 import type { Signed } from './signed';
 import { openSigned, seal } from './signed';
 import type { HandshakeReceive, HandshakeSend, JoinTransport, RelayServer, TransportCallbacks, TransportRoom } from './transport';
+import type { MediaRoom } from './linkRoom';
 import { mergeTransports } from './mergeTransports';
 import type { PeerRoomLogger } from './logger';
 import { noopLogger } from './logger';
@@ -62,6 +63,9 @@ const RESYNC_MS = 5_000;
 const WIRE_KEY = 'i';
 
 const HANDSHAKE_TIMEOUT_MS = 150_000;
+/** "Let in" holds this long for somebody the owner's room state does not have
+ *  (yet): normally it has them at once, and then membership counts. */
+const ADMITTED_FOR_MS = 30_000;
 
 type RoomStatus =
   | { kind: 'idle' }
@@ -128,6 +132,8 @@ type Rescue = {
   notePresence(memberId: string, direct: boolean): void;
   /** Our network may have changed (re-measure, retry soon). */
   networkChanged?(): void;
+  /** They left the room: no more attempts, and a fresh start if they come back. */
+  forget?(memberId: string): void;
   stop(): Promise<void>;
 };
 type MakeRescue = (deps: RescueDeps) => Rescue;
@@ -235,6 +241,8 @@ class RoomSession {
   private readonly seenIds = new Set<string>();
   /** Each member's page id from their bus presence (a reload changes it). */
   private readonly busPage = new Map<string, string>();
+  /** Each member's last goodbye on the bus, by their own clock. */
+  private readonly busByeAt = new Map<string, number>();
   /** Members that just came back in a new page (a reload or a new tab), until
    *  when: their old direct peer may be a closed tab that still looks alive
    *  for up to `healthMs`, so messages to them also go over the bus. */
@@ -291,7 +299,9 @@ class RoomSession {
     string,
     { name: string; avatar?: number; pub: string; since: number; resolvers: ((accept: boolean) => void)[]; human: boolean }
   >();
-  private readonly decided = new Map<string, boolean>();
+  /** What was decided about each joiner. A "yes" is only for the moment until
+   *  the room state has them; it ends when they leave (see `decisionOn`). */
+  private readonly decided = new Map<string, { accept: boolean; at: number }>();
   /** Tickets seen for admitted joiners (handed to them in the verdict). */
   private readonly tickets = new Map<string, Signed<TicketPayload>>();
   private readonly inRoomWaiters = new Set<() => void>();
@@ -383,6 +393,11 @@ class RoomSession {
 
   get transportRoom(): TransportRoom | null {
     return this.transport;
+  }
+
+  /** `media`, typed: the peer connections (`getPeers()`, by peer id) and streams. */
+  get mediaRoom(): MediaRoom | null {
+    return (this.transport?.media as MediaRoom | null | undefined) ?? null;
   }
 
   /** Listen to transport and peer events; returns an unsubscribe. */
@@ -738,6 +753,7 @@ class RoomSession {
       return; // the room state follows as a message
     }
     // I am in the room; they are asking to join.
+    if (!this.state) throw new Error('left the room');
     const accept = await this.decideJoiner(theirId, hello.name, hello.pub, hello.avatar);
     const banned = this.state?.banned.includes(theirId) ?? false;
     const ticket = accept ? this.tickets.get(theirId) : undefined;
@@ -765,7 +781,7 @@ class RoomSession {
     const state = this.state!;
     if (state.banned.includes(memberId)) return Promise.resolve(false);
     if (isMember(state, memberId)) return Promise.resolve(true);
-    const known = this.decided.get(memberId);
+    const known = this.decisionOn(memberId);
     if (known !== undefined) return Promise.resolve(known);
     return new Promise((resolve) => {
       const entry = this.held.get(memberId) ?? {
@@ -782,8 +798,18 @@ class RoomSession {
     });
   }
 
+  /** What was decided about a joiner who is not a member, if it still holds. */
+  private decisionOn(memberId: string): boolean | undefined {
+    const decision = this.decided.get(memberId);
+    if (decision?.accept && this.now() - decision.at > ADMITTED_FOR_MS) {
+      this.decided.delete(memberId);
+      return undefined;
+    }
+    return decision?.accept;
+  }
+
   private settle(memberId: string, accept: boolean) {
-    this.decided.set(memberId, accept);
+    this.decided.set(memberId, { accept, at: this.now() });
     const entry = this.held.get(memberId);
     this.held.delete(memberId);
     entry?.resolvers.forEach((resolve) => resolve(accept));
@@ -793,15 +819,16 @@ class RoomSession {
   private onHandshakeFailed(peerId: string) {
     const info = this.peers.get(peerId);
     this.peers.delete(peerId);
-    if (info && this.held.has(info.memberId)) {
-      // The joiner gave up or timed out; drop the request if no other
-      // connection of theirs is still asking.
-      const stillAsking = [...this.peers.values()].some((peer) => peer.memberId === info.memberId);
-      if (!stillAsking) {
-        this.held.delete(info.memberId);
-        this.emit();
-      }
-    }
+    if (info) this.dropKnock(info.memberId);
+  }
+
+  /** A joiner gave up, went away or timed out: their request goes, unless
+   *  another connection of theirs is still asking. */
+  private dropKnock(memberId: string) {
+    if (!this.held.has(memberId)) return;
+    if ([...this.peers.values()].some((peer) => peer.memberId === memberId)) return;
+    this.held.delete(memberId);
+    this.emit();
   }
 
   private noteRejection(reason: 'rejected' | 'banned') {
@@ -1004,7 +1031,9 @@ class RoomSession {
     return JSON.stringify(sealed);
   }
 
-  private async unwrapBus(plaintext: string): Promise<{ action: string; data: unknown; by: string; pub: string; to: string[] | null } | null> {
+  private async unwrapBus(
+    plaintext: string,
+  ): Promise<{ action: string; data: unknown; by: string; pub: string; to: string[] | null; at: number } | null> {
     let sealed: Signed<unknown>;
     try {
       sealed = JSON.parse(plaintext) as Signed<unknown>;
@@ -1012,20 +1041,34 @@ class RoomSession {
       return null;
     }
     if (!sealed || typeof sealed !== 'object' || !('payload' in sealed)) return null;
-    const payload = (await openSigned('wt-bus', sealed)) as { room: string; action: string; data: unknown; to: string[] | null } | null;
+    const payload = (await openSigned('wt-bus', sealed)) as {
+      room: string;
+      action: string;
+      data: unknown;
+      to: string[] | null;
+      at?: unknown;
+    } | null;
     if (!payload || payload.room !== this.roomId) return null;
-    return { action: payload.action, data: payload.data, by: sealed.by, pub: sealed.pub, to: payload.to ?? null };
+    const at = typeof payload.at === 'number' ? payload.at : 0;
+    return { action: payload.action, data: payload.data, by: sealed.by, pub: sealed.pub, to: payload.to ?? null, at };
   }
 
   private async busDeliver(plaintext: string) {
+    const generation = this.generation;
     const msg = await this.unwrapBus(plaintext);
+    if (generation !== this.generation) return; // left while it was being checked
     if (!msg || msg.by === this.me) return; // malformed, or our own echo
     if (msg.to && !msg.to.includes(this.me)) return; // addressed to someone else
     if (msg.action === 'bus-presence') {
+      // Relays repeat the last seconds to a page that just opened, newest
+      // first: "I am here" from before their goodbye is not a new knock.
+      if (msg.at <= (this.busByeAt.get(msg.by) ?? -Infinity)) return;
+      if (this.busByeAt.delete(msg.by)) this.leftOnPurpose.delete(msg.by);
       this.onBusPresence(msg.by, msg.pub, msg.data);
       return;
     }
     if (msg.action === 'bus-bye') {
+      this.busByeAt.set(msg.by, Math.max(msg.at, this.busByeAt.get(msg.by) ?? 0));
       this.onBusBye('bus:' + msg.by);
       return;
     }
@@ -1092,7 +1135,9 @@ class RoomSession {
     }
     // A fresh presence (a tick, or "I'm back") always gets a resync if behind;
     // a mere reply only if we did not just send one for that version.
-    this.resyncIfBehind(by, info.epoch, info.version, !info.reply);
+    // Let in, but no state has reached them at all: behind on everything.
+    const without = info.inRoom === false && info.epoch === undefined;
+    this.resyncIfBehind(by, without ? 0 : info.epoch, without ? 0 : info.version, !info.reply);
     if (!this.hasDirectPeer(by)) {
       const peerId = 'bus:' + by;
       if (this.state && isMember(this.state, by)) {
@@ -1100,7 +1145,7 @@ class RoomSession {
         this.peers.set(peerId, { memberId: by, pub, name, ...avatarField(avatar) });
         if (existing) this.emit();
         else this.onPeerJoin(peerId);
-      } else if (this.inRoom && this.state && !this.held.has(by) && this.decided.get(by) === undefined) {
+      } else if (this.inRoom && this.state && !this.held.has(by) && this.decisionOn(by) === undefined) {
         // A joiner reachable only over the bus: show it (approvers) and record
         // the context (everyone), exactly as the WebRTC handshake would. On
         // approve, the decision + room-state broadcast over the bus admit them.
@@ -1138,6 +1183,7 @@ class RoomSession {
   private onBusBye(peerId: string) {
     this.busPeers.delete(peerId.slice(4));
     if (this.peers.has(peerId)) this.onPeerLeave(peerId);
+    this.dropKnock(peerId.slice(4));
   }
 
   private broadcastPresence(reply = false) {
@@ -1168,6 +1214,7 @@ class RoomSession {
           if (last >= cutoff) continue;
           this.busPeers.delete(by);
           if (this.peers.has('bus:' + by)) this.onPeerLeave('bus:' + by);
+          this.dropKnock(by);
         }
       },
       Math.min(5_000, this.busPeerTimeoutMs / 2),
@@ -1213,12 +1260,14 @@ class RoomSession {
 
   /** A ticket signed by someone who may approve in OUR view of the room. */
   private async acceptTicket(ticket: Signed<TicketPayload>, expectedMember?: string): Promise<boolean> {
+    const generation = this.generation;
     const parsed = ticketSchema.safeParse(ticket);
     if (!parsed.success || !this.state) return false;
     const payload = await openSigned('wt-ticket', parsed.data);
     if (!payload || payload.room !== this.roomId) return false;
     if (expectedMember && payload.member !== expectedMember) return false;
     if ((await memberIdOf(payload.pub)) !== payload.member) return false;
+    if (generation !== this.generation || !this.state) return false; // left while it was being checked
     if (!canApprove(this.state, parsed.data.by) || this.keys[parsed.data.by] !== parsed.data.pub) return false;
     if (this.state.banned.includes(payload.member)) return false;
     if (this.isOwner) this.admitWithTicket(payload);
@@ -1235,11 +1284,13 @@ class RoomSession {
   private async onDecision(data: unknown) {
     const parsed = decisionSchema.safeParse(data);
     if (!parsed.success || !this.state) return;
+    const generation = this.generation;
     const payload = await openSigned('wt-decision', parsed.data);
-    if (!payload || payload.room !== this.roomId) return;
+    if (generation !== this.generation) return;
+    if (!payload || payload.room !== this.roomId || !this.state) return;
     if (!canApprove(this.state, parsed.data.by) || this.keys[parsed.data.by] !== parsed.data.pub) return;
     if (payload.kind === 'admitted') {
-      if (!payload.ticket || !(await this.acceptTicket(payload.ticket, payload.member))) return;
+      if (!payload.ticket || !(await this.acceptTicket(payload.ticket, payload.member)) || generation !== this.generation) return;
       if (payload.member === this.me) return;
       this.tickets.set(payload.member, payload.ticket);
       this.settle(payload.member, true);
@@ -1258,7 +1309,7 @@ class RoomSession {
     if (!this.state || !this.isOwner) return;
     const before = this.state;
     this.state = roomReducer(this.state, action);
-    this.noteRemoved(before, this.state);
+    this.noteChanges(before, this.state);
     // Keys of people no longer in the room are dropped with them. (Pending
     // joiners keep theirs: admitting is request → admit, and dropping the
     // key in between made every later signature of theirs unverifiable.)
@@ -1306,18 +1357,21 @@ class RoomSession {
   }
 
   private onRoomState(data: unknown): Promise<void> {
-    this.roomStateQueue = this.roomStateQueue.then(
-      () => this.applyRoomState(data),
-      () => this.applyRoomState(data),
-    );
+    const generation = this.generation;
+    const apply = () => this.applyRoomState(data, generation);
+    this.roomStateQueue = this.roomStateQueue.then(apply, apply);
     return this.roomStateQueue;
   }
 
-  private async applyRoomState(data: unknown) {
+  private async applyRoomState(data: unknown, generation: number) {
     const parsed = roomStateSchema.safeParse(data);
     if (!parsed.success) return;
     const envelope = parsed.data;
     const payload = await openSigned('wt-room-state', envelope);
+    // Meant for the room as I had it then. Taken after I came back to the
+    // same room, the owner's own copy would look like old news, and the
+    // status would stay "waiting".
+    if (generation !== this.generation) return;
     if (!payload || payload.state.code !== this.code) return;
     if (payload.keys[envelope.by] !== envelope.pub) return;
     const incoming = payload.state as RoomState;
@@ -1341,7 +1395,7 @@ class RoomSession {
       return;
     }
     const wasOwner = this.isOwner;
-    if (current) this.noteRemoved(current, incoming);
+    if (current) this.noteChanges(current, incoming);
     this.state = incoming;
     this.keys = payload.keys;
     this.envelope = envelope;
@@ -1352,8 +1406,7 @@ class RoomSession {
       this.notice = incoming.owner === this.me ? 'You are now the room owner.' : `${name} is now the room owner.`;
     }
     if (incoming.banned.includes(this.me)) {
-      this.setStatus({ kind: 'kicked' });
-      void this.leave({ silent: true, keepStatus: true });
+      this.removedFromRoom();
       return;
     }
     if (isMember(incoming, this.me) && !this.inRoom) this.setStatus({ kind: 'in-room' });
@@ -1372,7 +1425,10 @@ class RoomSession {
     if (info) {
       // Back (or here for the first time): no longer departed, for any reason.
       this.departed.delete(info.memberId);
-      this.leftOnPurpose.delete(info.memberId);
+      // A goodbye holds until they really are back: a new connection, or word
+      // over the relays from after it (see `busDeliver`). Merely falling back
+      // to the relays while they go, or a last heartbeat, is not that.
+      if (!peerId.startsWith('bus:') && !how.revived) this.leftOnPurpose.delete(info.memberId);
     }
     if (info && !peerId.startsWith('bus:') && !how.revived) {
       // Admitted over a direct path: alive now; its bus peer is redundant.
@@ -1423,9 +1479,17 @@ class RoomSession {
     return memberId !== undefined && this.leftOnPurpose.has(memberId) ? 'left' : 'dropped';
   }
 
-  /** Members a new room state no longer has left on purpose (or were removed). */
-  private noteRemoved(before: RoomState, after: RoomState) {
-    for (const memberId of Object.keys(before.members)) if (!after.members[memberId]) this.leftOnPurpose.add(memberId);
+  /** Members a new room state no longer has left on purpose (or were removed).
+   *  Their "let in" is over with that: coming back is a new knock. */
+  private noteChanges(before: RoomState, after: RoomState) {
+    for (const memberId of Object.keys(after.members)) if (!before.members[memberId]) this.leftOnPurpose.delete(memberId);
+    for (const memberId of Object.keys(before.members)) {
+      if (after.members[memberId]) continue;
+      this.leftOnPurpose.add(memberId);
+      this.decided.delete(memberId);
+      this.tickets.delete(memberId);
+      this.rescue?.forget?.(memberId);
+    }
   }
 
   // ── owner controls (Q5, Q6) ─────────────────────────────────────────────
@@ -1446,9 +1510,12 @@ class RoomSession {
     if (this.isOwner) this.applyAsOwner({ type: 'transferOwnership', by: this.me, to });
   }
 
-  async kick(memberId: string) {
-    if (!this.isOwner) return;
-    this.applyAsOwner({ type: 'kick', by: this.me, id: memberId });
+  /** Remove a member (owner only). They cannot come back, unless `ban: false`:
+   *  then they may knock again. */
+  async kick(memberId: string, options: { ban?: boolean } = {}) {
+    if (!this.isOwner || memberId === this.me) return;
+    if (options.ban === false) this.applyAsOwner({ type: 'leave', id: memberId });
+    else this.applyAsOwner({ type: 'kick', by: this.me, id: memberId });
     const message = await seal(this.identity, 'wt-kick', { kind: 'kick' as const, room: this.roomId, member: memberId });
     await this.transport?.send('kick', message);
     this.dropMember(memberId);
@@ -1457,23 +1524,31 @@ class RoomSession {
   private async onKick(data: unknown) {
     const parsed = kickSchema.safeParse(data);
     if (!parsed.success || !this.state) return;
+    const generation = this.generation;
     const payload = await openSigned('wt-kick', parsed.data);
-    if (!payload || payload.room !== this.roomId || parsed.data.by !== this.state.owner) return;
+    if (generation !== this.generation || !payload || payload.room !== this.roomId || parsed.data.by !== this.state.owner) return;
     if (payload.member === this.me) {
-      this.setStatus({ kind: 'kicked' });
-      void this.leave({ silent: true, keepStatus: true });
+      this.removedFromRoom();
       return;
     }
     this.dropMember(payload.member);
+  }
+
+  /** I was removed: nothing to come back to after a reload either. */
+  private removedFromRoom() {
+    this.storage?.save(null);
+    this.setStatus({ kind: 'kicked' });
+    void this.leave({ silent: true, keepStatus: true });
   }
 
   /** A member says goodbye on purpose; from the owner with `end`, the room is over. */
   private async onBye(data: unknown) {
     const parsed = byeSchema.safeParse(data);
     if (!parsed.success || !this.state || !this.inRoom) return;
+    const generation = this.generation;
     const payload = await openSigned('wt-bye', parsed.data);
     const by = parsed.data.by;
-    if (!payload || payload.room !== this.roomId || !this.state || this.keys[by] !== parsed.data.pub || by === this.me) return;
+    if (generation !== this.generation || !payload || payload.room !== this.roomId || !this.state || this.keys[by] !== parsed.data.pub || by === this.me) return;
     if (!payload.end) {
       this.leftOnPurpose.add(by);
       return;
@@ -1541,8 +1616,10 @@ class RoomSession {
 
   private async sendToOwner(payload: MemberOpPayload) {
     const owner = this.state?.owner;
-    const peerId = [...this.peers.entries()].find(([, info]) => info.memberId === owner)?.[0];
-    if (!peerId) return;
+    if (owner === undefined) return;
+    // Not connected to them yet (just let in, over the relays): the bus finds
+    // them. A goodbye that went nowhere left me a member for good.
+    const peerId = [...this.peers.entries()].find(([, info]) => info.memberId === owner)?.[0] ?? 'bus:' + owner;
     await this.transport?.send('member-op', await seal(this.identity, 'wt-member-op', payload), peerId);
   }
 
@@ -1550,9 +1627,10 @@ class RoomSession {
     if (!this.isOwner) return;
     const parsed = memberOpSchema.safeParse(data);
     if (!parsed.success) return;
+    const generation = this.generation;
     const payload = await openSigned('wt-member-op', parsed.data);
     const by = parsed.data.by;
-    if (!payload || payload.room !== this.roomId || this.peers.get(peerId)?.memberId !== by) return;
+    if (generation !== this.generation || !payload || payload.room !== this.roomId || this.peers.get(peerId)?.memberId !== by) return;
     if (payload.op === 'leave') this.applyAsOwner({ type: 'leave', id: by });
     else this.applyAsOwner({ type: 'rename', id: by, name: payload.name, avatar: payload.avatar });
   }
@@ -1624,6 +1702,7 @@ class RoomSession {
     await safely(() => bus?.leave());
     this.busPeers.clear();
     this.busPage.clear();
+    this.busByeAt.clear();
     this.newPageUntil.clear();
     this.healthy.clear();
     this.admitted.clear();
