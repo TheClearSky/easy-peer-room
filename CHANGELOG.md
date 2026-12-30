@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.5 — 2026-12-31
+
+- Fix: **a direct link could take a minute and a half to come back after one side had lost its network for a while.** The
+  direct-link rescue said `hello` once. Sent while the other side was away, it was lost; the attempt waited 60 s for an
+  answer and 30 s more before the next one, although both sides were back. `hello` now goes out every 2 s until it is
+  answered, and an answer that was lost is repeated. It stops when the member is reachable directly again or the room is
+  left. The side that starts the attempt (the smaller member id) needs this version.
+- Fix: an attempt that was still waiting when the room was left or its connections were restarted could send one more
+  message.
+
 ## 0.0.4 — 2026-12-20
 
 - Fix: **somebody who left on purpose could never come back.** The earlier "let in" was remembered, so the others

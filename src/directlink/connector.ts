@@ -4,7 +4,7 @@
  * same `attempt` id.
  *
  *   offerer                                answerer
- *   hello {profile} ───────────────────►
+ *   hello {profile} ───────────────────►   (again every 2 s until `ready`)
  *               ◄─────────────────────── ready {profile}
  *   plan = planLink(mine, theirs)
  *   N sockets (shared ICE login if N>1)
@@ -41,6 +41,9 @@ type ConnectOptions = {
 // Generous: the other side measures its network before it answers, and a
 // background tab's timers are slowed down a lot by the browser.
 const SIGNAL_TIMEOUT_MS = 60_000;
+/** The `hello` goes out again this often until `ready` comes: one sent while the other side was off the network is lost,
+ *  and the attempt then blocked every other one for a minute. */
+const HELLO_EVERY_MS = 2_000;
 const CHANNEL_LABEL = 'wt-link';
 
 const defaultMask = (ip: string) => (ip.includes(':') ? `*:${ip.split(':').pop()}` : `*.*.*.${ip.split('.').pop()}`);
@@ -265,8 +268,10 @@ async function connectLink(options: ConnectOptions): Promise<LinkResult> {
     let side: SidePlan;
     let remoteSdp: string;
     if (role === 'offerer') {
-      signal.send({ t: 'hello', attempt, profile });
-      const ready = await box.next('ready');
+      const hello = () => signal.send({ t: 'hello', attempt, profile });
+      hello();
+      const again = setInterval(hello, HELLO_EVERY_MS);
+      const ready = await box.next('ready').finally(() => clearInterval(again));
       plan = planLink(profile, ready.profile);
       if (options.adjustPlan) plan = options.adjustPlan(plan);
       log('plan', { role, plan, mine: profile, theirs: ready.profile });
@@ -287,8 +292,11 @@ async function connectLink(options: ConnectOptions): Promise<LinkResult> {
       remoteSdp = answer.sdp;
       await inBatches(sockets.pcs, (pc) => pc.setRemoteDescription({ type: 'answer', sdp: remoteSdp }));
     } else {
-      signal.send({ t: 'ready', attempt, profile });
-      const offer = await box.next('offer');
+      const ready = () => signal.send({ t: 'ready', attempt, profile });
+      // Another `hello` for this attempt: our `ready` did not get there (yet).
+      const off = signal.onMessage((message) => message.t === 'hello' && message.attempt === attempt && ready());
+      ready();
+      const offer = await box.next('offer').finally(off);
       plan = offer.plan;
       log('plan', { role, plan, mine: profile, theirs: options.hello?.profile ?? null });
       side = plan.answerer;

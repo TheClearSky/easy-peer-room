@@ -117,6 +117,8 @@ type MemberState = {
   failures: number;
   nextTryAt: number;
   linked: boolean;
+  /** Attempts of theirs that were answered: a late copy of a `hello` starts nothing again. */
+  answered: string[];
   /** Last presence kind written to the debug log, so it logs changes only. */
   seenAs?: 'direct' | 'relay';
 };
@@ -154,14 +156,17 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
       let state = members.get(memberId);
       if (!state) {
         const quick = deps.quickStart && Date.now() - createdAt < 10_000;
-        state = { firstSeen: quick ? quickFirstSeen() : Date.now(), running: null, failures: 0, nextTryAt: 0, linked: false };
+        state = { firstSeen: quick ? quickFirstSeen() : Date.now(), running: null, failures: 0, nextTryAt: 0, linked: false, answered: [] };
         members.set(memberId, state);
       }
       return state;
     };
 
-    const signalFor = (memberId: string): LinkSignal => ({
-      send: (message) => deps.sendSignal(memberId, message as unknown as JsonValue),
+    /** `may`: false once the attempt is void (room left, restarted) or, for a `hello`, no longer needed. */
+    const signalFor = (memberId: string, may: (message: LinkMessage) => boolean): LinkSignal => ({
+      send: (message) => {
+        if (may(message)) deps.sendSignal(memberId, message as unknown as JsonValue);
+      },
       onMessage: (handler) => {
         const set = handlers.get(memberId) ?? new Set();
         set.add(handler);
@@ -185,7 +190,7 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
         const result = await connectLink({
           role,
           attempt,
-          signal: signalFor(memberId),
+          signal: signalFor(memberId, (message) => !over() && !(message.t === 'hello' && state.seenAs === 'direct')),
           profile,
           iceServers: LINK_ICE_SERVERS,
           log,
@@ -264,7 +269,12 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
         if (!isLinkMessage(data)) return;
         if (data.t === 'hello') {
           const state = stateOf(memberId);
-          if (state.running === data.attempt) return;
+          if (state.running === data.attempt) {
+            handlers.get(memberId)?.forEach((handler) => handler(data)); // (they still wait for our `ready`)
+            return;
+          }
+          if (state.answered.includes(data.attempt)) return;
+          state.answered = [...state.answered, data.attempt].slice(-20);
           debugLog('link', 'hello received', { member: memberId.slice(0, 6), attempt: data.attempt });
           void run(memberId, 'answerer', data.attempt, data);
           return;
