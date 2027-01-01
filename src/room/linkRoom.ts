@@ -83,6 +83,7 @@ function createLinkRoom(options: {
     let peerId = `link:pending-${newId()}`;
     let resolveTheirId!: (id: string) => void;
     const theirId = new Promise<string>((resolve) => (resolveTheirId = resolve));
+    const early: (() => void)[] = [];
     const hsQueue: JsonValue[] = [];
     const hsWaiters: ((value: { data: unknown }) => void)[] = [];
     const parts = new Map<string, string[]>();
@@ -174,6 +175,7 @@ function createLinkRoom(options: {
         }
         case 'm':
           if (link.active) handlers.get(frame.a)?.(frame.d, peerId);
+          else if (early.length < 64) early.push(() => handlers.get(frame.a)?.(frame.d, peerId));
           return;
         case 'meta':
           link.metaByStream.set(frame.s, frame.d);
@@ -254,6 +256,7 @@ function createLinkRoom(options: {
           link.active = true;
           log('link admitted', { peerId });
           joins.forEach((handler) => handler(peerId));
+          for (const deliver of early.splice(0)) deliver();
           resolve(peerId);
         })
         .catch((error: unknown) => {

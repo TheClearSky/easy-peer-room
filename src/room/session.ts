@@ -125,6 +125,8 @@ type RescueDeps = {
   /** Armed by `restartTransport()`: the path was just cut on purpose, so the
    *  first attempt need not wait out the whole grace period. */
   quickStart?: boolean;
+  /** The user's own relay (TURN) servers: a rescued link may go through them. */
+  turnServers?: RelayServer[];
 };
 type Rescue = {
   room: TransportRoom;
@@ -638,6 +640,7 @@ class RoomSession {
       handshakeTimeoutMs: this.handshakeTimeoutMs,
       sendSignal: (memberId, data) => void this.sendBus('link', data, [memberId]),
       quickStart,
+      turnServers: this.turnServers(),
     });
     this.rescue = rescue;
     return mergeTransports(webrtc, rescue.room);
@@ -875,8 +878,7 @@ class RoomSession {
       send: async (action, data, target) => {
         const wire: JsonValue = { [WIRE_KEY]: randomToken(8), d: data };
         if (target === undefined) {
-          if (!detached) await webrtc.send(action, wire);
-          await toBus(action, wire);
+          await Promise.all([detached ? null : webrtc.send(action, wire), toBus(action, wire)]);
           return;
         }
         const targets = ([] as string[]).concat(target);
@@ -885,10 +887,9 @@ class RoomSession {
         // A direct peer that has gone quiet may be dead: send over the bus too.
         for (const id of direct) {
           const member = this.peers.get(id)?.memberId;
-          if (member && (detached || !this.healthy.has(id) || this.isNewPage(member)) && this.bus) busMembers.add(member);
+          if (member && (detached || !this.healthy.has(id) || this.isNewPage(member) || this.now() - (this.lastHeard.get(id) ?? 0) > this.heartbeatMs * 1.5) && this.bus) busMembers.add(member);
         }
-        if (direct.length > 0 && !detached) await webrtc.send(action, wire, direct);
-        if (busMembers.size > 0) await toBus(action, wire, [...busMembers]);
+        await Promise.all([direct.length > 0 && !detached ? webrtc.send(action, wire, direct) : null, busMembers.size > 0 ? toBus(action, wire, [...busMembers]) : null]);
       },
       on: (action, handler) => {
         this.onHandlers.set(action, handler);
@@ -968,6 +969,7 @@ class RoomSession {
       return;
     }
     if (!this.healthy.delete(peerId)) return;
+    this.bus?.prove?.();
     const reason = this.goneReason(info.memberId);
     this.departed.set(info.memberId, reason);
     for (const events of this.roomEvents) events.peerGone?.(peerId, info.memberId, reason);
@@ -1073,7 +1075,7 @@ class RoomSession {
       return;
     }
     if (msg.action === 'transport-restarted') {
-      this.onMemberRestarted(msg.by);
+      this.onMemberRestarted(msg.by, msg.at);
       return;
     }
     // Direct-link rescue signalling (its own protocol, never a room action).
@@ -1088,7 +1090,7 @@ class RoomSession {
     // replies take the fast path); else to its bus peer, registered first so
     // features know the sender (a presence may still be on its way).
     const direct = this.healthyPeersOf(msg.by)[0];
-    if (!direct && this.state && isMember(this.state, msg.by) && !this.peers.has('bus:' + msg.by)) {
+    if (!direct && this.state && isMember(this.state, msg.by) && !this.peers.has('bus:' + msg.by) && msg.at > (this.busByeAt.get(msg.by) ?? -Infinity)) {
       this.busPeers.set(msg.by, this.now());
       this.ensureBusPeer(msg.by);
     }
@@ -1438,6 +1440,7 @@ class RoomSession {
       this.healthy.add(peerId);
       this.dropBusPeer(info.memberId);
     }
+    if (info && !peerId.startsWith('bus:') && this.state && isMember(this.state, info.memberId)) this.rescue?.notePresence(info.memberId, true);
     if (info && this.ownerTimer && info.memberId === this.state?.owner) {
       clearTimeout(this.ownerTimer);
       this.ownerTimer = undefined;
@@ -1572,9 +1575,9 @@ class RoomSession {
   /** A member restarted its connections (`restartTransport()`): our direct
    *  peers to it are dead even if they still look open, so close them now
    *  (only those older than the notice) and let a fresh one form at once. */
-  private onMemberRestarted(memberId: string) {
+  private onMemberRestarted(memberId: string, at: number) {
     if (!this.inRoom || !this.state || !isMember(this.state, memberId)) return;
-    const cutoff = this.now() - RESTART_NOTICE_MARGIN_MS;
+    const cutoff = Math.min(this.now(), at) - RESTART_NOTICE_MARGIN_MS;
     for (const [peerId, info] of [...this.peers]) {
       if (info.memberId !== memberId || peerId.startsWith('bus:')) continue;
       if ((this.peerSince.get(peerId) ?? 0) > cutoff) continue;
@@ -1620,7 +1623,7 @@ class RoomSession {
     // Not connected to them yet (just let in, over the relays): the bus finds
     // them. A goodbye that went nowhere left me a member for good.
     const peerId = [...this.peers.entries()].find(([, info]) => info.memberId === owner)?.[0] ?? 'bus:' + owner;
-    await this.transport?.send('member-op', await seal(this.identity, 'wt-member-op', payload), peerId);
+    await this.transport?.send('member-op', await seal(this.identity, 'wt-member-op', payload), payload.op === 'leave' && !peerId.startsWith('bus:') ? [peerId, 'bus:' + owner] : peerId);
   }
 
   private async onMemberOp(data: unknown, peerId: string) {
@@ -1628,9 +1631,10 @@ class RoomSession {
     const parsed = memberOpSchema.safeParse(data);
     if (!parsed.success) return;
     const generation = this.generation;
+    const sender = this.peers.get(peerId)?.memberId ?? (peerId.startsWith('bus:') ? peerId.slice(4) : undefined);
     const payload = await openSigned('wt-member-op', parsed.data);
     const by = parsed.data.by;
-    if (generation !== this.generation || !payload || payload.room !== this.roomId || this.peers.get(peerId)?.memberId !== by) return;
+    if (generation !== this.generation || !payload || payload.room !== this.roomId || sender !== by) return;
     if (payload.op === 'leave') this.applyAsOwner({ type: 'leave', id: by });
     else this.applyAsOwner({ type: 'rename', id: by, name: payload.name, avatar: payload.avatar });
   }

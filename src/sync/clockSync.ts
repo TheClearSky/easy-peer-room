@@ -28,19 +28,24 @@ class ClockEstimate {
   private samples: ClockSample[] = [];
 
   constructor(
-    /** How many recent samples compete for "best". */
-    private readonly window = 8,
+    /** How many recent samples compete for "best" (5 minutes of them: while a file fills the line, every reply is late for that long). */
+    private readonly window = 150,
   ) {}
 
   add(sample: ClockSample | null): void {
     if (!sample) return;
-    this.samples = [...this.samples, sample].slice(-this.window);
+    // The true offset is within rtt / 2 of each sample. Two that cannot both be true: one of the clocks was set, the older ones are worth nothing.
+    const apart = (s: ClockSample) => Math.abs(s.offset - sample.offset) > (s.rtt + sample.rtt) / 2 + 20;
+    this.samples = [...this.samples.filter((s) => !apart(s)), sample].slice(-this.window);
   }
 
   /** The best (lowest-RTT) recent sample, or `null` before the first. */
   get best(): ClockSample | null {
     let best: ClockSample | null = null;
-    for (const sample of this.samples) if (best === null || sample.rtt < best.rtt) best = sample;
+    // (an older one counts for less, 1 ms a second: clocks drift)
+    const now = this.samples[this.samples.length - 1]?.at ?? 0;
+    const error = (s: ClockSample) => s.rtt / 2 + Math.abs(now - s.at) / 1000;
+    for (const sample of this.samples) if (best === null || error(sample) < error(best)) best = sample;
     return best;
   }
 

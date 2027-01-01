@@ -31,7 +31,12 @@ type BusHandlers = {
   /** A relay socket opened again after a drop (announce yourself now). */
   onReopen?(): void;
 };
-type Bus = { send(plaintext: string): void; leave(): Promise<void> };
+type Bus = {
+  send(plaintext: string): void;
+  /** Something suggests that the network changed: ask every relay socket for a sign of life. */
+  prove?(): void;
+  leave(): Promise<void>;
+};
 type JoinBus = (roomId: string, code: string, handlers: BusHandlers) => Promise<Bus>;
 
 /**
@@ -129,8 +134,10 @@ async function makeEvent(sk: Uint8Array, pubkey: string, kind: number, xtag: str
 /** A socket that hears nothing for this long is presumed dead (every relay
  *  echoes our own 8 s presence back). */
 const SILENT_MS = 25_000;
+/** How long a relay may take to answer a question (prove). */
+const PROOF_MS = 5_000;
 /** A socket still connecting after this long is retried. */
-const CONNECT_MS = 10_000;
+const CONNECT_MS = 6_000;
 
 /** One relay socket, with reconnect, a rate-limit backoff, and a liveness
  *  check (a socket can stay "open" for minutes after the network changed). */
@@ -164,7 +171,7 @@ function relaySocket(
       backoffMs = 1500;
       lastFrameAt = Date.now();
       if (ws) subscribe(ws);
-      if (everOpened) onReopen();
+      onReopen(); // (also the first time: what was announced before it was open went nowhere)
       everOpened = true;
     };
     ws.onmessage = (message) => {
@@ -214,7 +221,7 @@ function relaySocket(
       if (urgent && !quiet) restart(); // waiting out a backoff: the network just changed, try now
       return;
     }
-    if (ws.readyState === WebSocket.CONNECTING && now - openedAt > CONNECT_MS) {
+    if (ws.readyState === WebSocket.CONNECTING && now - openedAt > (urgent ? 1_000 : CONNECT_MS)) {
       // Still not connected: a relay that is down or unreachable from here.
       // A failed attempt like any other: wait out the (growing) backoff, so an
       // unreachable relay is tried ever less often instead of every 10 s.
@@ -233,12 +240,30 @@ function relaySocket(
       open();
     }, backoffMs);
     // A relay that has never answered this session is retried up to every
-    // 2 min; one that worked before, up to every 30 s.
-    backoffMs = Math.min(backoffMs * 2, everOpened ? 30_000 : 120_000);
+    // 2 min while others work; one that worked before, or when none works, up to every 8 s.
+    backoffMs = Math.min(backoffMs * 2, everOpened || !othersUp() ? 8_000 : 120_000);
   };
   open();
 
+  /** Is this socket alive? Asks the relay (the same subscription again: it answers EOSE) and starts anew without an
+   *  answer. Frames that a frozen page finds waiting say nothing about the network now, so they do not count. */
+  let proving: ReturnType<typeof setTimeout> | undefined;
+  const prove = () => {
+    if (proving || isLeaving()) return;
+    proving = setTimeout(() => {
+      const asked = ws;
+      if (isLeaving() || !asked || asked.readyState !== WebSocket.OPEN) return void (proving = undefined);
+      subscribe(asked);
+      const at = Date.now();
+      proving = setTimeout(() => {
+        proving = undefined;
+        if (!isLeaving() && ws === asked && lastFrameAt < at) restart();
+      }, PROOF_MS);
+    }, 1000);
+  };
+
   return {
+    prove,
     publish(frame: string) {
       if (ws?.readyState === WebSocket.OPEN && Date.now() >= rateLimitedUntil) ws.send(frame);
     },
@@ -246,6 +271,7 @@ function relaySocket(
     /** Periodic (urgent=false) or after a network change / tab shown (urgent). */
     check,
     close() {
+      clearTimeout(proving);
       clearTimeout(retry);
       retry = undefined;
       try {
@@ -310,8 +336,18 @@ function createNostrBus(options: NostrBusOptions = {}): JoinBus {
         ),
       ),
     );
-    const watchdog = setInterval(() => sockets.forEach((socket) => socket.check(false)), 5_000);
-    const urgent = () => sockets.forEach((socket) => socket.check(true));
+    let lastTick = Date.now();
+    const watchdog = setInterval(() => {
+      const slept = Date.now() - lastTick > 6_000;
+      lastTick = Date.now();
+      sockets.forEach((socket) => socket.check(slept));
+      if (slept) prove();
+    }, 2_000);
+    const prove = () => sockets.forEach((socket) => socket.prove());
+    const urgent = () => {
+      sockets.forEach((socket) => socket.check(true));
+      prove();
+    };
     const onVisible = () => {
       if (document.visibilityState === 'visible') urgent();
     };
@@ -323,6 +359,7 @@ function createNostrBus(options: NostrBusOptions = {}): JoinBus {
     }
 
     return {
+      prove,
       send(plaintext) {
         if (leaving) return;
         void (async () => {
