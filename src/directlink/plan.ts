@@ -74,6 +74,9 @@ const NO_UDP_REASON = 'One network blocks UDP, so no direct link is possible fro
 
 const plain: SidePlan = { sockets: 1, spray: { kind: 'none' } };
 
+/** One side has a relay (TURN) server: one ordinary connection each, which works between any two networks. */
+const relayPlan: LinkPlan = { name: 'relay', feasible: true, reason: 'A relay server is set, so a link through it should work.', offerer: plain, answerer: plain, timeoutMs: BASE_TIMEOUT_MS };
+
 function planLink(offerer: NatProfile | null, answerer: NatProfile | null): LinkPlan {
   const a = kindOf(offerer);
   const b = kindOf(answerer);
@@ -140,4 +143,4 @@ function planLink(offerer: NatProfile | null, answerer: NatProfile | null): Link
   );
 }
 
-export { BIRTHDAY_SOCKETS, CHECKS_PER_SECOND, kindOf, NO_UDP_REASON, planLink, rangeOf, triesFor };
+export { BIRTHDAY_SOCKETS, CHECKS_PER_SECOND, kindOf, NO_UDP_REASON, planLink, rangeOf, relayPlan, triesFor };

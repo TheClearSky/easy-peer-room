@@ -16,7 +16,7 @@
  * Every socket carries a NEGOTIATED data channel (id 0, `wt-link`), so the
  * winner needs no extra round trip, whichever socket it is.
  */
-import { planLink } from './plan';
+import { planLink, relayPlan } from './plan';
 import { candidateLines, publicAddresses, randomIceLogin, sprayPorts, withIceLogin } from './sdp';
 import type { LinkMessage, LinkPlan, LinkResult, LinkSignal, Logger, NatProfile, SidePlan } from './types';
 import { LinkError } from './types';
@@ -28,6 +28,10 @@ type ConnectOptions = {
   profile: NatProfile | null;
   iceServers: RTCIceServer[];
   log: Logger;
+  /** This side brings a relay (TURN) server (it is among `iceServers`). */
+  relay?: boolean;
+  /** Offerer: false when the last try through a relay failed (then the plan goes by the networks). */
+  mayRelay?: boolean;
   /** Answerer only: the `hello` that started this attempt. */
   hello?: Extract<LinkMessage, { t: 'hello' }>;
   /** Debug / tests: change the plan the offerer picked. */
@@ -92,7 +96,7 @@ function inbox(signal: LinkSignal, attempt: string) {
 }
 
 /** Wait until candidates are in: complete, or shortly after the first public one. */
-function settleGathering(pc: RTCPeerConnection, maxMs = 6000, afterPublicMs = 1500): Promise<string> {
+function settleGathering(pc: RTCPeerConnection, relay = false, maxMs = 6000, afterPublicMs = relay ? 4000 : 1500): Promise<string> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve('already complete');
   return new Promise((resolve) => {
     let afterTimer: ReturnType<typeof setTimeout> | undefined;
@@ -107,6 +111,7 @@ function settleGathering(pc: RTCPeerConnection, maxMs = 6000, afterPublicMs = 15
     const maxTimer = setTimeout(() => done('time limit'), maxMs);
     const onCandidate = (event: RTCPeerConnectionIceEvent) => {
       if (!event.candidate) return done('end of candidates');
+      if (relay && / typ relay /.test(event.candidate.candidate)) return done('relay address in');
       if (/ typ srflx /.test(event.candidate.candidate) && afterTimer === undefined)
         afterTimer = setTimeout(() => done('public address in'), afterPublicMs);
     };
@@ -124,6 +129,8 @@ type Sockets = {
   /** Per channel: messages buffered until the caller drains them (see LinkResult.drainEarly). */
   drains: (() => unknown[])[];
   login: { ufrag: string; pwd: string } | null;
+  /** Counted out of `socketsOpen`. */
+  closed?: boolean;
 };
 
 async function openSockets(count: number, iceServers: RTCIceServer[]): Promise<Sockets> {
@@ -131,6 +138,7 @@ async function openSockets(count: number, iceServers: RTCIceServer[]): Promise<S
   const pcs: RTCPeerConnection[] = [];
   const channels: RTCDataChannel[] = [];
   const drains: (() => unknown[])[] = [];
+  count = Math.max(1, Math.min(count, MAX_SOCKETS - socketsOpen));
   for (let i = 0; i < count; i += 1) {
     // Only socket 0 asks STUN for its public address (it is the one whose SDP
     // travels); the rest just need to exist and answer checks.
@@ -147,8 +155,14 @@ async function openSockets(count: number, iceServers: RTCIceServer[]): Promise<S
     channels.push(channel);
     pcs.push(pc);
   }
+  socketsOpen += count;
   return { pcs, channels, drains, login: count > 1 ? randomIceLogin() : null };
 }
+
+/** A browser allows 500 peer connections per page, and refuses ALL new ones after that (also the ordinary links of other
+ *  members). Two attempts of 256 at once passed it: the later one takes what is left. */
+const MAX_SOCKETS = 320;
+let socketsOpen = 0;
 
 /** Run `fn` over items, 32 at a time (256 sockets one by one took ~5 s). */
 async function inBatches<T>(items: T[], fn: (item: T) => Promise<unknown>, size = 32): Promise<void> {
@@ -156,6 +170,7 @@ async function inBatches<T>(items: T[], fn: (item: T) => Promise<unknown>, size 
 }
 
 function closeAll(sockets: Sockets | null, except = -1) {
+  if (sockets && !sockets.closed) ((sockets.closed = true), (socketsOpen -= sockets.pcs.length));
   sockets?.pcs.forEach((pc, i) => {
     if (i !== except) pc.close();
   });
@@ -268,11 +283,12 @@ async function connectLink(options: ConnectOptions): Promise<LinkResult> {
     let side: SidePlan;
     let remoteSdp: string;
     if (role === 'offerer') {
-      const hello = () => signal.send({ t: 'hello', attempt, profile });
+      const hello = () => signal.send({ t: 'hello', attempt, profile, relay: options.relay === true, byNet: options.mayRelay === false });
       hello();
       const again = setInterval(hello, HELLO_EVERY_MS);
       const ready = await box.next('ready').finally(() => clearInterval(again));
       plan = planLink(profile, ready.profile);
+      if ((options.relay || ready.relay) && (options.mayRelay !== false || !plan.feasible)) plan = relayPlan;
       if (options.adjustPlan) plan = options.adjustPlan(plan);
       log('plan', { role, plan, mine: profile, theirs: ready.profile });
       side = plan.offerer;
@@ -284,7 +300,7 @@ async function connectLink(options: ConnectOptions): Promise<LinkResult> {
         const sdp = login ? withIceLogin(offer.sdp ?? '', login) : (offer.sdp ?? '');
         await pc.setLocalDescription({ type: 'offer', sdp });
       });
-      const gathered = await settleGathering(sockets.pcs[0]);
+      const gathered = await settleGathering(sockets.pcs[0], options.relay);
       const sdp = sockets.pcs[0].localDescription?.sdp ?? '';
       log('offer sent', { sockets: side.sockets, gathered, publicAddresses: publicAddresses(sdp).map((a) => `${mask(a.ip)}:${a.port}`) });
       signal.send({ t: 'offer', attempt, sdp, plan });
@@ -292,7 +308,7 @@ async function connectLink(options: ConnectOptions): Promise<LinkResult> {
       remoteSdp = answer.sdp;
       await inBatches(sockets.pcs, (pc) => pc.setRemoteDescription({ type: 'answer', sdp: remoteSdp }));
     } else {
-      const ready = () => signal.send({ t: 'ready', attempt, profile });
+      const ready = () => signal.send({ t: 'ready', attempt, profile, relay: options.relay === true });
       // Another `hello` for this attempt: our `ready` did not get there (yet).
       const off = signal.onMessage((message) => message.t === 'hello' && message.attempt === attempt && ready());
       ready();
@@ -310,7 +326,7 @@ async function connectLink(options: ConnectOptions): Promise<LinkResult> {
         const sdp = login ? withIceLogin(answer.sdp ?? '', login) : (answer.sdp ?? '');
         await pc.setLocalDescription({ type: 'answer', sdp });
       });
-      const gathered = await settleGathering(sockets.pcs[0]);
+      const gathered = await settleGathering(sockets.pcs[0], options.relay);
       const sdp = sockets.pcs[0].localDescription?.sdp ?? '';
       log('answer sent', { sockets: side.sockets, gathered, publicAddresses: publicAddresses(sdp).map((a) => `${mask(a.ip)}:${a.port}`) });
       signal.send({ t: 'answer', attempt, sdp });

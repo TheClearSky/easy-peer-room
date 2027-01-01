@@ -23,7 +23,7 @@ import { createLinkRoom } from './linkRoom';
 import { getLinkStatus, setLinkStatus } from './linkStatus';
 import type { PeerRoomLogger } from './logger';
 import { maskIp, noopLogger } from './logger';
-import type { TransportCallbacks, TransportRoom } from './transport';
+import type { RelayServer, TransportCallbacks, TransportRoom } from './transport';
 
 type RescueDeps = {
   selfId: string;
@@ -33,6 +33,8 @@ type RescueDeps = {
   sendSignal(memberId: string, data: JsonValue): void;
   /** Right after `restartTransport()`: the first attempt waits QUICK_WAIT_MS, not the whole grace. */
   quickStart?: boolean;
+  /** The user's own relay (TURN) servers: a rescued link may go through them. */
+  turnServers?: RelayServer[];
 };
 
 type Rescue = {
@@ -62,6 +64,8 @@ const MAX_BACKOFF_MS = 2 * 60_000;
 const QUICK_WAIT_MS = 3_000;
 /** A network change or the page coming back nudges the other side at most this often. */
 const NUDGE_EVERY_MS = 5_000;
+/** A relay (TURN) server works between any two networks, so a failed try means that it, or a line, was down: try again soon. */
+const RELAY_RETRY_MS = 30_000;
 /** A plan judged infeasible is retried after this (networks change). */
 const INFEASIBLE_RETRY_MS = 3 * 60_000;
 /** …but sooner when one side measured "no UDP at all": a phone between two
@@ -69,7 +73,7 @@ const INFEASIBLE_RETRY_MS = 3 * 60_000;
 const NO_UDP_RETRY_MS = 60_000;
 
 /** The defaults: on, after a 10 s grace. */
-const DEFAULT_RESCUE_CONFIG: RescueConfig = { enabled: true, waitMs: 10_000 };
+const DEFAULT_RESCUE_CONFIG: RescueConfig = { enabled: true, waitMs: 6_000 };
 
 /** The config from the page URL's debug params (see the top of this file). */
 function rescueConfigFromUrl(search = typeof location === 'undefined' ? '' : location.search): RescueConfig {
@@ -142,6 +146,7 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
       handshakeTimeoutMs: deps.handshakeTimeoutMs,
       log: (event, data) => debugLog('link', event, data),
     });
+    const turn = deps.turnServers ?? [];
     const members = new Map<string, MemberState>();
     const handlers = new Map<string, Set<(message: LinkMessage) => void>>();
     let stopped = !config.enabled;
@@ -185,14 +190,20 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
       setLinkStatus(memberId, { state: 'trying', at: Date.now() });
       log('attempt start', { role });
       try {
-        const profile = await sharedProfiles.get();
+        // With a relay (TURN) server on either side the networks do not matter, so nothing is measured. When that failed
+        // (the server is down), every other attempt goes by the networks, if they allow a link at all.
+        const mayRelay = hello ? !hello.byNet : state.failures % 2 === 0;
+        const relay = mayRelay && (turn.length > 0 || hello?.relay === true);
+        const profile = relay && (!hello || hello.relay !== undefined) ? null : await sharedProfiles.get();
         if (over()) return;
         const result = await connectLink({
           role,
           attempt,
           signal: signalFor(memberId, (message) => !over() && !(message.t === 'hello' && state.seenAs === 'direct')),
           profile,
-          iceServers: LINK_ICE_SERVERS,
+          iceServers: [...LINK_ICE_SERVERS, ...turn],
+          relay: turn.length > 0,
+          mayRelay,
           log,
           hello,
           adjustPlan: config.adjustPlan,
@@ -220,7 +231,7 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
         const plan = error instanceof LinkError ? error.plan : null;
         state.failures += 1;
         const ruledOut = plan && !plan.feasible ? (plan.reason === NO_UDP_REASON ? NO_UDP_RETRY_MS : INFEASIBLE_RETRY_MS) : null;
-        const backoff = ruledOut ?? Math.min(MAX_BACKOFF_MS, 30_000 * 2 ** (state.failures - 1));
+        const backoff = ruledOut ?? (plan?.name === 'relay' ? Math.min(RELAY_RETRY_MS, 10_000 * state.failures) : Math.min(MAX_BACKOFF_MS, 30_000 * 2 ** (state.failures - 1)));
         state.nextTryAt = Date.now() + backoff;
         setLinkStatus(memberId, {
           state: 'failed',
@@ -240,7 +251,7 @@ function createRescueFactory(options: RescueFactoryOptions = {}) {
       if (stopped) return;
       const state = stateOf(memberId);
       const now = Date.now();
-      if (state.linked || state.running || now < state.nextTryAt || now - state.firstSeen < config.waitMs) return;
+      if (state.linked || state.seenAs === 'direct' || state.running || now < state.nextTryAt || now - state.firstSeen < config.waitMs) return;
       // One side offers: the smaller member id (both sides agree without talking).
       if (deps.myMemberId >= memberId) {
         if (!getLinkStatus(memberId)) setLinkStatus(memberId, { state: 'waiting', at: now });

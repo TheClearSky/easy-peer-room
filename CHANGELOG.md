@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.6 — 2027-01-01
+
+Found by running the library in thousands of simulated sessions; each has a test that failed before.
+
+- A direct link that was lost may now come back through your own relay (TURN) server. Before, the rescue never used it, and two strict networks waited for minutes. When the relay server was the problem, every other try goes by the networks. Members on 0.0.5 or older still work.
+- The rescue starts 6 s after a loss (was 10 s), and no longer starts when the link is back.
+- A relay socket that died silently (sleep, a network change) is found out in seconds instead of 25 to 35 s. What was announced before a socket was open is announced again.
+- A page never opens more than 320 peer connections for link attempts. Two big attempts at once passed the browser's limit of 500, and then every new connection was refused.
+- A late "I restarted" notice no longer closes the link that came after it.
+- Messages sent while a link is going silent also go over the relays, and the first messages over a rescued link are kept.
+- Somebody who leaves while the host is frozen or offline for a moment is taken off the list.
+- The clock: a file that fills the line no longer pushes the good samples out, and a clock that was set is noticed at once.
+
 ## 0.0.5 — 2026-12-31
 
 - Fix: **a direct link could take a minute and a half to come back after one side had lost its network for a while.** The

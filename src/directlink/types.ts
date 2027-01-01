@@ -48,8 +48,10 @@ type LinkPlan = {
 
 /** Messages between the two sides (carried by the caller's signal). */
 type LinkMessage =
-  | { t: 'hello'; attempt: string; profile: NatProfile | null }
-  | { t: 'ready'; attempt: string; profile: NatProfile | null }
+  /** `relay`: this side can bring a relay (TURN) server (absent: an older version, which cannot). `byNet`: this try goes by the
+   *  networks (the last one through a relay failed), so both are measured. */
+  | { t: 'hello'; attempt: string; profile: NatProfile | null; relay?: boolean; byNet?: boolean }
+  | { t: 'ready'; attempt: string; profile: NatProfile | null; relay?: boolean }
   | { t: 'offer'; attempt: string; sdp: string; plan: LinkPlan }
   | { t: 'answer'; attempt: string; sdp: string }
   | { t: 'abort'; attempt: string; reason: string };

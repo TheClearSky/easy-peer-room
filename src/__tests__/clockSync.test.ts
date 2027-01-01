@@ -25,4 +25,18 @@ describe('clock sync', () => {
     expect(clock.sampleCount).toBe(2);
     expect(clock.best?.rtt).toBe(200);
   });
+
+  it('a file that fills the line for a minute does not push the good sample out (0.0.6)', () => {
+    const clock = new ClockEstimate();
+    clock.add(clockSample(0, 42_020, 40)); // offset 42 000, rtt 40
+    for (let i = 1; i <= 30; i++) clock.add(clockSample(i * 2000, i * 2000 + 42_000 + 2_900, i * 2000 + 3_000)); // (late one way only: 1.4 s off)
+    expect(clock.best?.offset).toBe(42_000);
+  });
+
+  it('their clock was set: the samples from before count no more (0.0.6)', () => {
+    const clock = new ClockEstimate();
+    clock.add(clockSample(0, 42_020, 40));
+    clock.add(clockSample(2_000, 39_040, 2_080)); // (set back by 5 s; a slower answer)
+    expect(clock.best?.offset).toBe(37_000);
+  });
 });
